@@ -6,7 +6,7 @@ A lightweight, embeddable C++17 HTTP/HTTPS/WebSocket server library built on Boo
 
 - **HTTP/1.1** server with static file serving from a configurable document root
 - **HTTPS/TLS** support via OpenSSL (optional, enabled at compile time)
-- **WebSocket** support (RFC 6455) with multiple endpoint routing on different URL paths
+- **WebSocket** support (RFC 6455) with multiple endpoint routing on different URL paths, close status codes chosen by the handler, and an optional pong deadline
 - **Session management** with a pluggable session store interface (in-memory by default)
 - **Authentication** — Login-form-based and HTTP Basic/Digest methods
 - **JWT token** generation and validation (via jwt-cpp)

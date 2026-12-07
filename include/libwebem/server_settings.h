@@ -95,6 +95,7 @@ public:
 			", min_request_body_rate=" + std::to_string(min_request_body_rate) +
 			", ws_max_frame_size=" + std::to_string(ws_max_frame_size) +
 			", ws_max_message_size=" + std::to_string(ws_max_message_size) +
+			", ws_pong_timeout=" + std::to_string(ws_pong_timeout) +
 			", trusted_proxy_header_family=" + std::to_string(static_cast<int>(trusted_proxy_header_family)) +
 			", jwt_expected_issuer='" + jwt_expected_issuer + "'" +
 			"]'";
@@ -489,6 +490,14 @@ public:
 	/// since a message can be split into arbitrarily many frames that each
 	/// individually stay under that limit.
 	size_t ws_max_message_size{ 4 * 1024 * 1024 };
+
+	/// Seconds a WebSocket client has to answer a server ping with a pong.
+	/// The server pings a WebSocket that has been silent for the read timeout
+	/// (20 s); with this set, a client that sends no pong within this many
+	/// seconds after that ping is dropped. Any pong counts. 0 = no deadline
+	/// (the default): a client that never answers is only dropped by the
+	/// 20-minute abandoned-connection timeout.
+	int ws_pong_timeout{ 0 };
 
 	// Optional heartbeat callbacks (set by the application)
 	std::function<void(const std::string& name)> on_heartbeat;

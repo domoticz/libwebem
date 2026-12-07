@@ -29,6 +29,12 @@ namespace http {
 			// slack term in compute_buf_max_size() below documents itself.
 			constexpr std::size_t kReadChunkBytes = 4096;
 
+			/// Seconds a websocket may spend closing: from the moment its close
+			/// frame is queued until the client has read it and closed its end.
+			/// Long enough for a client on a slow link to drain a few frames,
+			/// short enough that a client that stopped reading is gone quickly.
+			constexpr int kWsCloseGraceSeconds = 5;
+
 			/// Upper bound for _buf, the connection's receive buffer.
 			///
 			/// A default-constructed boost::asio::streambuf has max_size() ==
@@ -94,6 +100,9 @@ namespace http {
 			, initial_request_timer_(io_context)
 			, min_request_body_rate_(settings.min_request_body_rate)
 			, ws_session_renewal_timer_(io_context)
+			, ws_close_timer_(io_context)
+			, ws_pong_timeout_(settings.ws_pong_timeout)
+			, ws_pong_timer_(io_context)
 			, connection_manager_(manager)
 			, request_handler_(handler)
 			, _buf(compute_buf_max_size(settings))
@@ -139,6 +148,11 @@ namespace http {
 				return true;
 			});
 			websocket_parser.SetLimits(settings.ws_max_frame_size, settings.ws_max_message_size);
+			// Close frames go through WS_Close so the frame is written and the closing
+			// state entered in one strand task. Like the writers above, these capture
+			// `this` and are only invoked from handle_read on a live connection.
+			websocket_parser.SetCloseWriter([this](const std::string &payload) { WS_ClosePayload(payload); });
+			websocket_parser.SetPongCallback([this]() { OnWebsocketPong(); });
 			socket_ = std::make_unique<boost::asio::ip::tcp::socket>(io_context);
 		}
 
@@ -161,6 +175,9 @@ namespace http {
 			, initial_request_timer_(io_context)
 			, min_request_body_rate_(settings.min_request_body_rate)
 			, ws_session_renewal_timer_(io_context)
+			, ws_close_timer_(io_context)
+			, ws_pong_timeout_(settings.ws_pong_timeout)
+			, ws_pong_timer_(io_context)
 			, connection_manager_(manager)
 			, request_handler_(handler)
 			, _buf(compute_buf_max_size(settings))
@@ -206,6 +223,11 @@ namespace http {
 				return true;
 			});
 			websocket_parser.SetLimits(settings.ws_max_frame_size, settings.ws_max_message_size);
+			// Close frames go through WS_Close so the frame is written and the closing
+			// state entered in one strand task. Like the writers above, these capture
+			// `this` and are only invoked from handle_read on a live connection.
+			websocket_parser.SetCloseWriter([this](const std::string &payload) { WS_ClosePayload(payload); });
+			websocket_parser.SetPongCallback([this]() { OnWebsocketPong(); });
 			socket_ = nullptr;
 			sslsocket_ = std::make_unique<ssl_socket>(io_context, context);
 		}
@@ -332,6 +354,17 @@ namespace http {
 			cancel_read_timeout();
 			cancel_handshake_timeout();
 			cancel_initial_request_timeout();
+			try {
+				ws_close_timer_.cancel();
+				ws_pong_timer_.cancel();
+			}
+			catch (...) {
+			}
+			ws_pong_pending_ = false;
+			// A close asked for after this point (a handler's close function, still
+			// queued on strand_) has nothing left to close: without this it would
+			// write to the closed socket and start ws_close_timer_ again.
+			ws_close_requested_ = true;
 
 			// Release any body-budget reservation still outstanding: the request
 			// that reserved it never finished (the connection is being torn down
@@ -441,6 +474,7 @@ namespace http {
 			// set timeout timer
 			reset_read_timeout();
 
+			read_pending_ = true;
 			if (secure_) {
 #ifdef WWW_ENABLE_SSL
 				// Perform secure read
@@ -515,11 +549,13 @@ namespace http {
 				if (self->connection_type == ConnectionType::connection_websocket) {
 					self->MyWriteOnStrand(CWebsocketFrame::Create(opcode_text, resp, false));
 				}
-				else if (self->connection_type == ConnectionType::connection_http) {
+				else if ((self->connection_type == ConnectionType::connection_http) && !self->ws_close_requested_) {
 					// socket connection not set up yet, add to queue
 					self->QueuePreUpgradeFrame(CWebsocketFrame::Create(opcode_text, resp, false));
 				}
-				// else: the websocket is closing, the frame is dropped
+				// else: the websocket is closing, or a close was asked for before
+				// the 101 went out (the close frame is already queued, nothing may
+				// follow it), or the connection is stopped: the frame is dropped
 			});
 		}
 
@@ -530,12 +566,136 @@ namespace http {
 				if (self->connection_type == ConnectionType::connection_websocket) {
 					self->MyWriteOnStrand(CWebsocketFrame::Create(opcode_binary, data, false));
 				}
-				else if (self->connection_type == ConnectionType::connection_http) {
+				else if ((self->connection_type == ConnectionType::connection_http) && !self->ws_close_requested_) {
 					// socket connection not set up yet, add to queue
 					self->QueuePreUpgradeFrame(CWebsocketFrame::Create(opcode_binary, data, false));
 				}
-				// else: the websocket is closing, the frame is dropped
+				// else: the websocket is closing, or a close was asked for before
+				// the 101 went out (the close frame is already queued, nothing may
+				// follow it), or the connection is stopped: the frame is dropped
 			});
+		}
+
+		void connection::WS_Close(uint16_t code, const std::string& reason)
+		{
+			WS_ClosePayload(CWebsocket::MakeClosePayload(code, reason));
+		}
+
+		void connection::WS_ClosePayload(const std::string& payload)
+		{
+			// Same strand as WS_Write, so the close frame lands after every frame
+			// written before this call and before none written after it.
+			boost::asio::post(strand_, [self = shared_from_this(), payload]() {
+				self->CloseWebsocketOnStrand(payload, false);
+			});
+		}
+
+		void connection::CloseWebsocketOnStrand(const std::string& payload, bool discard_queued)
+		{
+			if (ws_close_requested_)
+				return; // only the first close counts
+			const std::string frame = CWebsocketFrame::Create(opcode_close, payload, false);
+			if (connection_type == ConnectionType::connection_http) {
+				// Asked for between the handler's creation and the 101 response
+				// (OnUpgrade or Start): the 101 task, already behind us on strand_,
+				// writes the response, and this frame waits in the pre-upgrade queue
+				// behind any frame the handler wrote first. WriteThenSetConnectionType
+				// then enters the closing state instead of the open one.
+				ws_close_requested_ = true;
+				QueuePreUpgradeFrame(frame);
+				return;
+			}
+			if (connection_type != ConnectionType::connection_websocket)
+				return; // already closing, or not a websocket at all
+			ws_close_requested_ = true;
+			{
+				std::unique_lock<std::mutex> lock(writeMutex);
+				if (discard_queued) {
+					// The client is not reading: drop what still waits so the close
+					// frame is next after the write in flight, instead of last behind
+					// a queue that will never drain.
+					writeQ.clear();
+					writeQ_bytes_ = 0;
+				}
+				if (write_in_progress) {
+					// Exempt from max_write_queue_bytes on purpose: at most 125 bytes,
+					// and the close must not be lost to the bound it may be closing for.
+					writeQ.push_back(frame);
+					writeQ_bytes_ += frame.size();
+				}
+				else {
+					SocketWrite(frame);
+				}
+			}
+			EnterWebsocketClosing();
+		}
+
+		void connection::EnterWebsocketClosing()
+		{
+			// Runs on strand_ (from CloseWebsocketOnStrand or the 101 task). strand_
+			// runs on the single io thread, so keepalive_ and the timers are not
+			// raced by handle_read/handle_write.
+			connection_type = ConnectionType::connection_websocket_closing;
+			keepalive_ = false;
+			ws_pong_pending_ = false;
+			try {
+				ws_pong_timer_.cancel();
+			}
+			catch (...) {
+			}
+			ws_close_timer_.expires_after(std::chrono::seconds(kWsCloseGraceSeconds));
+			ws_close_timer_.async_wait([self = shared_from_this()](const boost::system::error_code& err) {
+				self->handle_ws_close_timeout(err);
+			});
+		}
+
+		void connection::FinishWebsocketClose()
+		{
+			if (ws_close_written_)
+				return;
+			ws_close_written_ = true;
+			status_ = ENDING_WRITE;
+			// RFC 6455 section 7.1.1: the server closes the TCP connection first.
+			// Half-close rather than close: closing a socket with unread input
+			// (a client still sending, or its own close frame on the way) makes
+			// the stack answer with a reset, and a client that sees the reset
+			// before it has read our close frame loses the status code. The
+			// client closes its end on the FIN; handle_read then reads EOF and
+			// stops the connection, or ws_close_timer_ does.
+			boost::system::error_code ignored_ec;
+			socket().shutdown(boost::asio::ip::tcp::socket::shutdown_send, ignored_ec);
+			if (!read_pending_)
+				read_more();
+		}
+
+		void connection::handle_ws_close_timeout(const boost::system::error_code& error)
+		{
+			if (error)
+				return; // cancelled by stop()
+			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "%s -> websocket close not completed within %d seconds, dropping connection",
+				host_remote_endpoint_address_.c_str(), kWsCloseGraceSeconds);
+			connection_manager_.stop(shared_from_this());
+		}
+
+		void connection::OnWebsocketPong()
+		{
+			if (!ws_pong_pending_)
+				return;
+			ws_pong_pending_ = false;
+			try {
+				ws_pong_timer_.cancel();
+			}
+			catch (...) {
+			}
+		}
+
+		void connection::handle_ws_pong_timeout(const boost::system::error_code& error)
+		{
+			if (error || !ws_pong_pending_ || (connection_type != ConnectionType::connection_websocket))
+				return;
+			if (m_logger) m_logger->Log(LogLevel::Status, "%s -> websocket client answered no ping within %d seconds, dropping connection",
+				host_remote_endpoint_address_.c_str(), ws_pong_timeout_);
+			connection_manager_.stop(shared_from_this());
 		}
 
 		void connection::MyWrite(const std::string& buf)
@@ -602,7 +762,17 @@ namespace http {
 						if (m_logger) m_logger->Log(LogLevel::Status,
 							"%s -> write queue exceeded %zu bytes (%zu queued), client is not reading; dropping connection",
 							host_remote_endpoint_address_.c_str(), max_write_queue_bytes_, queued_bytes);
-						post_stop();
+						if (connection_type == ConnectionType::connection_websocket) {
+							// Tell a websocket client why (1013, try again later) when it
+							// still reads at all: the frames still waiting are dropped,
+							// the close frame follows the write in flight, and the close
+							// grace timer drops the client if even that never drains.
+							// We are on strand_ here, as CloseWebsocketOnStrand needs.
+							CloseWebsocketOnStrand(CWebsocket::MakeClosePayload(1013, ""), true);
+						}
+						else {
+							post_stop();
+						}
 					}
 				}
 				break;
@@ -613,7 +783,15 @@ namespace http {
 		{
 			boost::asio::post(strand_, [self = shared_from_this(), buf, new_type]() {
 				self->MyWriteOnStrand(buf);
-				self->connection_type = new_type;
+				if ((new_type == ConnectionType::connection_websocket) && self->ws_close_requested_) {
+					// The handler closed the connection before the 101 went out; its
+					// close frame is already in the pre-upgrade queue behind this
+					// response, so go straight to the closing state.
+					self->EnterWebsocketClosing();
+				}
+				else {
+					self->connection_type = new_type;
+				}
 			});
 		}
 
@@ -768,6 +946,7 @@ namespace http {
 
 		void connection::handle_read(const boost::system::error_code& error, std::size_t bytes_transferred)
 		{
+			read_pending_ = false;
 			status_ = READING;
 
 			// data read, no need for timeouts (RK, note: race condition)
@@ -1034,6 +1213,26 @@ namespace http {
 											reply_.ws_session);
 										websocket_parser.SetHandler(ws_handler);
 										webem->RegisterWebsocketHandler(ws_handler);
+										if (ws_handler)
+										{
+											// Optional hook: what the handler may want to know
+											// about the upgrade request (nothing secret), and a
+											// close function for any thread.
+											WebsocketUpgradeInfo info;
+											const char* hdr = request::get_req_header(&request_, "Origin");
+											if (hdr)
+												info.origin = hdr;
+											hdr = request::get_req_header(&request_, "Host");
+											if (hdr)
+												info.host = hdr;
+											info.path = req_path;
+											info.remote_address = reply_.originHost.empty() ? request_.host_remote_address : reply_.originHost;
+											info.close = [weak_self](uint16_t code, const std::string& reason) {
+												if (auto self = weak_self.lock())
+													self->WS_Close(code, reason);
+											};
+											ws_handler->OnUpgrade(info);
+										}
 									}
 								}
 							}
@@ -1279,8 +1478,15 @@ namespace http {
 						read_more();
 					}
 					break;
-				case ConnectionType::connection_websocket:
 				case ConnectionType::connection_websocket_closing:
+					// Our close frame is queued or out: nothing more is parsed or
+					// dispatched (after a protocol error the rest of the stream is not
+					// even frames). Read and discard until the client closes its end
+					// (EOF below) or ws_close_timer_ gives up on it.
+					_buf.consume(_buf.size());
+					read_more();
+					break;
+				case ConnectionType::connection_websocket:
 					// Drain all complete frames from the buffer before yielding back to
 					// the async read loop. Without this loop, bursts of frames that all
 					// arrive in a single async_read_some callback leave frames 2..N stuck
@@ -1295,14 +1501,16 @@ namespace http {
 						read_more();
 					}
 					else {
-						// A connection close control packet was received. The parser has posted
-						// the close reply onto strand_ through MyWrite; switch to the closing state
-						// through the same strand, after that reply, or MyWriteOnStrand would drop
-						// it. Once the write queue has drained handle_write stops the connection,
-						// because keepalive_ is now false.
-						boost::asio::post(strand_, [self = shared_from_this()]() {
-							self->connection_type = ConnectionType::connection_websocket_closing;
-						});
+						// The parser ended the connection (a close frame from the client,
+						// a handler returning false, a protocol error or an oversized
+						// frame) and asked for a close frame through WS_Close, which
+						// writes it and enters the closing state in one strand task.
+						// Once that frame is out handle_write half-closes the socket and
+						// reading resumes, discarding, until the client closes too.
+						// Every parser path that clears keep_alive asks for a close;
+						// this one is a backstop and does nothing when that close is
+						// already queued (only the first close counts).
+						WS_Close(1002, "");
 					}
 					break;
 				}
@@ -1370,8 +1578,18 @@ namespace http {
 					}
 					connection_manager_.stop(shared_from_this());
 			}
-			else if (keepalive_)
+			else if (connection_type == ConnectionType::connection_websocket_closing)
 			{
+				// The close frame is the last thing ever queued on a closing
+				// websocket, so an empty queue here means it is out.
+				FinishWebsocketClose();
+			}
+			else if (keepalive_ || (connection_type == ConnectionType::connection_websocket))
+			{
+				// An open websocket with keepalive_ already cleared: the parser has
+				// asked for a close (WS_Close) whose strand task has not run yet, so
+				// the close frame is not even queued. Stopping here would lose it;
+				// that task queues it and the closing branch above finishes the job.
 				status_ = ENDING_WRITE;
 				reset_abandoned_timeout();
 			}
@@ -1530,6 +1748,15 @@ namespace http {
 			if (!error && keepalive_ && (connection_type == ConnectionType::connection_websocket)) {
 				// For WebSockets that requested keep-alive, use a Server side Ping
 				websocket_parser.SendPing();
+				// With ws_pong_timeout set, the client must answer it in time. The
+				// deadline is not moved by later pings while one is outstanding.
+				if ((ws_pong_timeout_ > 0) && !ws_pong_pending_) {
+					ws_pong_pending_ = true;
+					ws_pong_timer_.expires_after(std::chrono::seconds(ws_pong_timeout_));
+					ws_pong_timer_.async_wait([self = shared_from_this()](const boost::system::error_code& err) {
+						self->handle_ws_pong_timeout(err);
+					});
+				}
 			}
 			else if (!error && keepalive_ && (connection_type == ConnectionType::connection_sse)) {
 				// SSE clients never send data, so the read timer must not close the connection.

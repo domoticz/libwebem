@@ -31,6 +31,7 @@ This directory holds two kinds of tests:
 | `test_cors.py` | API/page responses carry no CORS header by default; an unlisted Origin gets nothing; an allow-listed Origin is echoed exactly with `Vary: Origin`; static assets are unaffected (still unconditional `*`); a WebSocket upgrade from a foreign Origin is rejected for a trusted-network-authenticated session, including same-origin default-port normalisation. The policy is runtime-switchable via `cWebem::SetCorsPolicy()`: a `*` entry echoes any Origin (never a literal `*`), `cors_allow_trusted_networks` echoes IP-literal origins inside trusted ranges (hostnames never resolved), and both apply to WebSocket upgrades too. |
 | `test_ws_write_race.py` | `WS_Write()` called from an independent application thread while the io thread is tearing a connection down (client RST) does not crash or hang the server under sustained load. This is a stress test, not a proof — MSVC has no ThreadSanitizer, so a clean run demonstrates survival under load, not the absence of a data race. |
 | `test_tls_handshake_timeout.py` | A client that completes the TCP handshake but never sends a TLS ClientHello is dropped near the configured `tls_handshake_timeout` instead of being held open indefinitely (previously bounded only by the 20-minute abandoned-connection timeout). Needs `openssl` at configure time to generate a throwaway self-signed certificate; see below. |
+| `test_ws_close.py` | The WebSocket close handshake: a client close frame is answered with its own status code and the TCP connection closed promptly; a handler returning false closes with `GetCloseStatus()` (1000 by default, also for a handler written against the original interface); `WebsocketUpgradeInfo::close` works from an application thread and from `OnUpgrade()` before the 101, keeps frame order and ignores a second close; `OnUpgrade()` sees Origin, Host and path; nothing ever follows a close frame (also after a close from `OnUpgrade()` with a greeting written in `Start()`); invalid codes (0 included) become 1000 with the reason kept and long reasons are cut on a UTF-8 boundary; an oversized frame or message gets 1009 and a protocol error 1002, each closed promptly; the server half-closes after its close frame and still takes data from the client; a client that stops reading gets 1013 and one that never reads at all is dropped by the 5 s close grace timer; `ws_pong_timeout` drops a client that ignores the ping and keeps one that answers (any pong counts), and nothing changes with it off. Takes about 30 s (the server pings after 20 s of silence). |
 
 ## Running everything
 
@@ -68,6 +69,7 @@ itself only checks the process exit code, not the count:
 | `test_cors.py` | 23 |
 | `test_ws_write_race.py` | 7 |
 | `test_tls_handshake_timeout.py` | 7 |
+| `test_ws_close.py` | 73 |
 
 **630 checks across 14 suites, 0 failures**, on a clean build.
 

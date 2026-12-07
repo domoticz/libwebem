@@ -81,6 +81,13 @@ namespace http {
 			void WS_Write(const std::string& packet_data);
 			// send binary packet over websocket
 			void WS_WriteBinary(const std::string& data);
+			/// Close the websocket with a status code and reason (see
+			/// WebsocketUpgradeInfo::close). Callable from any thread; the work runs
+			/// on strand_. Only the first close of a connection counts.
+			void WS_Close(uint16_t code, const std::string& reason);
+			/// The same with a ready-made close payload, which may be empty (no
+			/// status code): the parser's answer to a client close without one.
+			void WS_ClosePayload(const std::string& payload);
 			/// Add content to write buffer
 			void MyWrite(const std::string& buf);
 			/// Timer handlers
@@ -118,6 +125,24 @@ namespace http {
 			/// Queue a WebSocket frame produced before the HTTP 101 response was written.
 			/// Keeps writeQ_bytes_ in step, which the raw writeQ.push_back it replaces did not.
 			void QueuePreUpgradeFrame(const std::string& frame);
+			/// Runs only on strand_. Queue a close frame behind what is already
+			/// queued (or, with discard_queued, behind the write in flight only,
+			/// dropping the frames still waiting) and enter the closing state in the
+			/// same step, so nothing written afterwards can follow the close frame.
+			/// Before the 101 response is out the frame joins the pre-upgrade queue
+			/// and the closing state is entered by WriteThenSetConnectionType.
+			void CloseWebsocketOnStrand(const std::string& payload, bool discard_queued);
+			/// Switch to connection_websocket_closing: stop treating the connection
+			/// as keep-alive, stop waiting for a pong and start the close grace timer.
+			void EnterWebsocketClosing();
+			/// Called from handle_write once the close frame (and everything before
+			/// it) has been written: half-close the socket so the client sees the end
+			/// of the stream, and read (discarding) until the client closes too.
+			void FinishWebsocketClose();
+			void handle_ws_close_timeout(const boost::system::error_code& error);
+			void handle_ws_pong_timeout(const boost::system::error_code& error);
+			/// A pong arrived: the client is alive, stop the pong deadline.
+			void OnWebsocketPong();
 			/// Close this connection from whichever thread noticed the problem.
 			/// Posts to the io_context so connection_manager is only ever touched
 			/// from the io thread, even when MyWrite is called by an application thread.
@@ -258,6 +283,27 @@ namespace http {
 			std::string m_ws_session_id;
 			/// Periodic session renewal timer for WebSocket connections
 			boost::asio::steady_timer ws_session_renewal_timer_;
+
+			/// Bounds how long a websocket may stay in the closing state: a client
+			/// that neither reads the close frame nor closes its end is dropped when
+			/// this fires. Started by EnterWebsocketClosing().
+			boost::asio::steady_timer ws_close_timer_;
+			/// Seconds a client has to answer a server ping; 0 disables the check.
+			/// See server_settings::ws_pong_timeout.
+			int ws_pong_timeout_;
+			/// Deadline for the pong to the last ping; armed only when
+			/// ws_pong_timeout_ > 0.
+			boost::asio::steady_timer ws_pong_timer_;
+			/// A ping is out and no pong has come back yet. io thread only.
+			bool ws_pong_pending_{ false };
+			/// A close was asked for (only the first counts), or the connection was
+			/// stopped. Read and written on strand_ and in stop(), all on the io thread.
+			bool ws_close_requested_{ false };
+			/// The close frame has been written and the socket half-closed. io thread only.
+			bool ws_close_written_{ false };
+			/// An async read is outstanding (set by read_more, cleared at the start
+			/// of handle_read), so FinishWebsocketClose never starts a second one.
+			bool read_pending_{ false };
 
 			/// The manager for this connection.
 			connection_manager& connection_manager_;

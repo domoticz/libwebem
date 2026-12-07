@@ -44,6 +44,9 @@ namespace http
 			/// after the length prefix is decoded, before any payload bytes are
 			/// required to be present.
 			frame_parse_result Parse(const uint8_t *bytes, size_t size, size_t max_frame_size);
+			/// True when the last Parse() returned protocol_error because the
+			/// declared payload length exceeded max_frame_size.
+			bool TooLarge() const { return too_large; }
 			const std::string &Payload();
 			bool isFinal();
 			size_t Consumed();
@@ -58,6 +61,7 @@ namespace http
 			bool rsvi3;
 			opcodes opcode;
 			bool masking;
+			bool too_large{ false };
 			size_t payloadlen, bytes_consumed;
 			std::string payload;
 		};
@@ -69,6 +73,24 @@ namespace http
 			~CWebsocket() = default;
 			virtual boost::tribool parse(const uint8_t *begin, size_t size, size_t &bytes_consumed, bool &keep_alive);
 			virtual void SendClose(const std::string &packet_data);
+			/// Send a close frame carrying a status code and a reason. Goes to the
+			/// close writer when one is set (see SetCloseWriter), otherwise to the
+			/// plain writer as a ready-made frame.
+			void SendClose(uint16_t code, const std::string &reason);
+			/// Build the payload of a close frame: the 2-byte status code in network
+			/// order followed by the reason, cut to 123 bytes without splitting a
+			/// UTF-8 sequence. A code that may not be sent on the wire (see
+			/// IsSendableCloseCode), 0 included, becomes 1000 and the reason is
+			/// kept. Never returns an empty payload.
+			static std::string MakeClosePayload(uint16_t code, const std::string &reason);
+			/// RFC 6455 section 7.4: codes an endpoint may put in a close frame.
+			static bool IsSendableCloseCode(uint16_t code);
+			/// Route close frames to fn instead of the plain writer. The connection
+			/// uses this to write the close frame and enter the closing state in one
+			/// step, so nothing written later can follow the close frame.
+			void SetCloseWriter(std::function<void(const std::string &payload)> fn);
+			/// Called for every pong frame received (any payload).
+			void SetPongCallback(std::function<void()> fn);
 			virtual void SendPing();
 			virtual void Start();
 			virtual void Stop();
@@ -100,6 +122,8 @@ namespace http
 			std::shared_ptr<IWebsocketHandler> m_handler;
 			std::function<void(const std::string &packet_data)> MyWrite;
 			std::function<void(const std::string &packet_data)> m_WSWrite;
+			std::function<void(const std::string &payload)> m_CloseWrite;
+			std::function<void()> m_OnPong;
 		};
 
 	} // namespace server

@@ -203,10 +203,6 @@ public:
     void Start() override { /* connection opened */ }
     void Stop()  override { /* connection closed */ }
 
-    // Store session cookie / auth info from the upgrade HTTP handshake
-    void store_session_id(const http::server::request& req,
-                          const http::server::reply& rep) override {}
-
 private:
     std::function<void(const std::string&)> m_writer;
 };
@@ -214,7 +210,9 @@ private:
 // Register the endpoint — one factory call per new connection
 server.RegisterWebsocketEndpoint("/ws/echo",
     [](http::server::cWebem* webem,
-       std::function<void(const std::string&)> writer)
+       std::function<void(const std::string&)> writer,          // text frames
+       std::function<void(const std::string&)> /*binary_writer*/,
+       const http::server::WebEmSession& /*session*/)  // resolved at the upgrade
     {
         return std::make_shared<MyHandler>(webem, std::move(writer));
     },
@@ -223,6 +221,60 @@ server.RegisterWebsocketEndpoint("/ws/echo",
 ```
 
 Multiple endpoints can coexist on different paths. Clients connect using the standard WebSocket URL: `ws://host:port/ws/echo`.
+
+#### Closing a connection, and the upgrade request
+
+Two optional `IWebsocketHandler` methods (both have defaults, so existing
+handlers compile unchanged):
+
+```cpp
+class MyHandler : public http::server::IWebsocketHandler {
+    // Called once, after the factory and before Start(), on the io thread.
+    void OnUpgrade(const http::server::WebsocketUpgradeInfo& info) override {
+        // info.origin, info.host, info.path, info.remote_address: nothing secret.
+        if (!m_allowedOrigins.count(info.origin))
+            info.close(1008, "origin not allowed");   // also fine here, before the 101
+        m_close = info.close;  // keep it: callable from any thread, any time
+    }
+
+    // Asked when Handle() returns false; 1000 and "" unless changed.
+    void GetCloseStatus(uint16_t& code, std::string& reason) override {
+        code = m_code;  reason = m_reason;
+    }
+    ...
+};
+
+// From a worker thread, e.g. when the session behind the socket has ended:
+m_close(4401, "session ended");
+```
+
+- The close frame goes out after every frame written before the call; frames
+  written after it are dropped. Only the first close of a connection counts.
+- The connection is closed once the close frame is out: the server half-closes
+  the socket (the client sees the end of the stream at once) and drops the
+  connection when the client closes its end, or after 5 seconds.
+- Codes that may not be sent (below 1000, 1004 to 1006, 1015 to 2999, above
+  4999) become 1000. The reason is cut to 123 bytes on a UTF-8 character
+  boundary. `http::server::ws_close_code` names the common codes.
+- `info.close` holds the connection weakly: calling it after the connection is
+  gone does nothing.
+
+The library itself now closes with a status code:
+
+| Event | Close code |
+|---|---|
+| Client sent a close frame | the client's own code (empty close if it sent none) |
+| `Handle()` returned false | `GetCloseStatus()`, default 1000 |
+| Frame over `ws_max_frame_size`, message over `ws_max_message_size` | 1009 |
+| Unmasked frame, reserved bits or opcode, bad control frame | 1002 |
+| Client stopped reading, write queue over `max_write_queue_bytes` | 1013 (queued frames dropped, close follows the write in flight) |
+
+#### Ping and pong deadline
+
+A WebSocket that has been silent for the read timeout (20 s) gets a ping.
+`server_settings::ws_pong_timeout` (seconds, default 0 = off) drops a client
+that sends no pong within that time after the ping. Any pong counts. With it
+off, a client that never answers stays until the 20-minute abandoned timeout.
 
 ---
 

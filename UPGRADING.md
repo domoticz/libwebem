@@ -1,5 +1,54 @@
 # Upgrading libwebem
 
+## 1.32.0: WebSocket close codes, Origin for handlers, pong deadline
+
+The ABI changed (new virtual methods, new members), so the version is 1.32.0.
+A host that relies on the new API can check it at compile time:
+
+```cpp
+#include <libwebem/webem_version.h>
+static_assert(WEBEM_VERSION_MAJOR > 1 || (WEBEM_VERSION_MAJOR == 1 && WEBEM_VERSION_MINOR >= 32),
+              "needs libwebem 1.32.0 or later (IWebsocketHandler::OnUpgrade)");
+```
+
+Source-compatible: no host code has to change. A host that subclasses
+`IWebsocketHandler` must be rebuilt, because the interface gained two virtual
+methods (with default bodies). See "Closing a connection, and the upgrade
+request" in `docs/INTEGRATION.md`.
+
+New API:
+
+- `virtual void IWebsocketHandler::OnUpgrade(const WebsocketUpgradeInfo& info)`:
+  called after the factory and before `Start()`. `WebsocketUpgradeInfo` carries
+  `origin`, `host`, `path`, `remote_address` and
+  `std::function<void(uint16_t code, const std::string& reason)> close`, which
+  closes the connection with that status from any thread. A host can now apply
+  its own allowed-origin list to cookie logins as well (close 1008).
+- `virtual void IWebsocketHandler::GetCloseStatus(uint16_t& code, std::string& reason)`:
+  the status sent when `Handle()` returns false (default 1000).
+- `server_settings::ws_pong_timeout` (int seconds, default 0 = off): drop a
+  client that answers no server ping within this time.
+- `http::server::ws_close_code` constants; `CWebsocket::SendClose(code, reason)`,
+  `CWebsocket::MakeClosePayload()`, `CWebsocket::IsSendableCloseCode()`.
+  A code that may not be sent, 0 included, becomes 1000 and the reason is kept.
+
+Behavior changes an integrator can notice:
+
+- **A close frame from the library now carries a status code** (was empty):
+  1000 when a handler returns false, the client's own code in answer to its
+  close, 1009 for an oversized frame or message, 1002 for a protocol error.
+- **An oversized frame or a protocol error closes the connection at once**
+  (close frame, then TCP close). It used to stop reading and leave the socket
+  open until the 20-minute abandoned timeout.
+- **A WebSocket client that stops reading gets close 1013** before the TCP
+  close: frames still waiting in the write queue are dropped, the close frame
+  follows the write in flight, and the connection is dropped after 5 seconds
+  if even that is not read. SSE and plain HTTP keep the plain TCP close.
+- **After its close frame is written the server half-closes the socket** and
+  reads (discarding) until the client closes or 5 seconds pass, instead of
+  closing the socket outright, so a client still sending does not get a reset
+  that could hide the close frame.
+
 ## Streamed downloads
 
 `reply::set_download_file()` is source-compatible and now suits files of any

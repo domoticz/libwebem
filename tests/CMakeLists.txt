@@ -113,6 +113,14 @@ target_link_libraries(test_dns_rebinding_server PRIVATE webem Boost::boost)
 add_executable(test_initial_request_timeout_server test_initial_request_timeout_server.cpp)
 target_link_libraries(test_initial_request_timeout_server PRIVATE webem Boost::boost)
 
+# Server used by test_ws_close.py. The WebSocket close handshake and every way a
+# connection ends: a client close is answered and the connection closed promptly,
+# a handler picks the close status (GetCloseStatus) or closes from any thread
+# (WebsocketUpgradeInfo::close), oversized frames get 1009, a client that stops
+# reading gets 1013, and ws_pong_timeout drops a client that answers no ping.
+add_executable(test_ws_close_server test_ws_close_server.cpp)
+target_link_libraries(test_ws_close_server PRIVATE webem Boost::boost)
+
 # Integration tests: each Python driver launches its own server binary over a
 # loopback TCP port and exercises it from outside the process, so they cover
 # things the in-process unit tests structurally cannot (real accept()/socket
@@ -145,12 +153,13 @@ if(Python3_Interpreter_FOUND)
     webem_add_python_test(test_ws_write_race      test_ws_write_race.py     test_ws_write_race_server)
     webem_add_python_test(test_dns_rebinding             test_dns_rebinding.py             test_dns_rebinding_server)
     webem_add_python_test(test_initial_request_timeout   test_initial_request_timeout.py   test_initial_request_timeout_server)
+    webem_add_python_test(test_ws_close                  test_ws_close.py                  test_ws_close_server)
 else()
-    message(STATUS "webem tests: Python 3 interpreter not found -- the 10 Python-driven "
+    message(STATUS "webem tests: Python 3 interpreter not found -- the 11 Python-driven "
                     "integration tests (test_connection_limits, test_proxy_trust, "
                     "test_accept_resilience, test_auth_hardening, test_auth_bypass, test_download_leak, "
                     "test_cors, test_ws_write_race, test_dns_rebinding, "
-                    "test_initial_request_timeout) will not be registered with ctest. "
+                    "test_initial_request_timeout, test_ws_close) will not be registered with ctest. "
                     "Install Python 3 and re-run cmake to enable them.")
 endif()
 
