@@ -250,6 +250,24 @@ namespace http {
 		}
 #endif
 
+		connection::~connection()
+		{
+			// stop() hands the websocket or SSE handler to cWebem for its Stop()
+			// and leaves nothing behind, so normally there is nothing left here.
+			// A handler still attached means this connection was never stopped (an io_context torn
+			// down with work pending, for one); give it its Stop() anyway, so a
+			// handler that registered itself somewhere is never destroyed without
+			// it. Inline, on whichever thread drops the last reference: cWebem may
+			// already be gone at this point, so its cleanup thread is not used.
+			auto handler = websocket_parser.DetachHandler();
+			if (handler) {
+				try { handler->Stop(); } catch (...) {}
+			}
+			if (sse_handler_) {
+				try { sse_handler_->Stop(); } catch (...) {}
+			}
+		}
+
 		void connection::start()
 		{
 			boost::system::error_code ec;
@@ -305,9 +323,14 @@ namespace http {
 		// than calling stop() directly from outside the io thread.
 		void connection::stop()
 		{
-			switch (connection_type) {
-			case ConnectionType::connection_websocket:
-			case ConnectionType::connection_websocket_closing:
+			// A websocket handler is stopped whatever connection_type says. The
+			// factory runs in handle_read while the connection is still
+			// connection_http, and the switch to connection_websocket happens later,
+			// in the strand task that writes the 101 response; a stop() in between
+			// (server shutdown, for one) used to skip the handler, which was then
+			// destroyed without Stop(). DetachHandler() leaves the parser empty, so
+			// a second stop() finds nothing and Stop() runs exactly once; a
+			// connection that never had a handler finds nothing either.
 			{
 				auto handler = websocket_parser.DetachHandler();
 				if (handler) {
@@ -328,25 +351,22 @@ namespace http {
 						try { handler->Stop(); } catch (...) {}
 					}
 				}
-				break;
 			}
-			case ConnectionType::connection_sse:
+			// Same for an SSE handler: it is set only on the SSE path, and the
+			// switch to connection_sse happens in the strand task that writes the
+			// headers, which a stop() can come before.
+			if (sse_handler_)
 			{
-				if (sse_handler_)
+				auto* webem = request_handler_.Get_myWebem();
+				if (webem)
 				{
-					auto* webem = request_handler_.Get_myWebem();
-					if (webem)
-					{
-						webem->ScheduleSseHandlerCleanup(std::move(sse_handler_));
-					}
-					else
-					{
-						try { sse_handler_->Stop(); } catch (...) {}
-					}
-					sse_handler_.reset();
+					webem->ScheduleSseHandlerCleanup(std::move(sse_handler_));
 				}
-				break;
-			}
+				else
+				{
+					try { sse_handler_->Stop(); } catch (...) {}
+				}
+				sse_handler_.reset();
 			}
 			// Cancel timers
 			cancel_ws_session_renewal();
@@ -365,6 +385,7 @@ namespace http {
 			// queued on strand_) has nothing left to close: without this it would
 			// write to the closed socket and start ws_close_timer_ again.
 			ws_close_requested_ = true;
+			stopped_ = true;
 
 			// Release any body-budget reservation still outstanding: the request
 			// that reserved it never finished (the connection is being torn down
@@ -782,6 +803,8 @@ namespace http {
 		void connection::WriteThenSetConnectionType(const std::string& buf, ConnectionType new_type)
 		{
 			boost::asio::post(strand_, [self = shared_from_this(), buf, new_type]() {
+				if (self->stopped_)
+					return; // stopped before the response went out: nothing to write to
 				self->MyWriteOnStrand(buf);
 				if ((new_type == ConnectionType::connection_websocket) && self->ws_close_requested_) {
 					// The handler closed the connection before the 101 went out; its

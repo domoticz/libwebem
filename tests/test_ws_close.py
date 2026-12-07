@@ -69,11 +69,11 @@ def free_port():
 
 
 class Server:
-    def __init__(self, exe, pong_timeout):
+    def __init__(self, exe, pong_timeout, shutdown_wait_ms=300):
         self.port = free_port()
         exe = os.path.abspath(exe)
         self.proc = subprocess.Popen(
-            [exe, str(self.port), str(pong_timeout)], stdout=subprocess.PIPE,
+            [exe, str(self.port), str(pong_timeout), str(shutdown_wait_ms)], stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=os.path.dirname(exe))
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -88,9 +88,10 @@ class Server:
         raise RuntimeError("server did not become ready")
 
     def _drain(self):
+        self.lines = []
         try:
-            for _ in self.proc.stdout:
-                pass
+            for line in self.proc.stdout:
+                self.lines.append(line.rstrip())
         except Exception:
             pass
 
@@ -112,6 +113,36 @@ class Server:
 
     def __exit__(self, *a):
         self.stop()
+
+
+def http_get(port, path, timeout=5.0):
+    """Body of a GET, or None."""
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        s.settimeout(timeout)
+        s.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                   % path).encode("ascii"))
+        buf = b""
+        while True:
+            c = s.recv(65536)
+            if not c:
+                break
+            buf += c
+        s.close()
+        head, _, body = buf.partition(b"\r\n\r\n")
+        return body.decode("ascii", "replace") if head.startswith(b"HTTP/1.1 200") else None
+    except Exception:
+        return None
+
+
+def parse_counters(text):
+    """'created=1 started=1 ...' -> dict of ints."""
+    out = {}
+    for part in (text or "").split():
+        k, _, v = part.partition("=")
+        if v.isdigit():
+            out[k] = int(v)
+    return out
 
 
 def http_ping(port, timeout=5.0):
@@ -490,6 +521,207 @@ def test_close_grace(srv):
     c.close()
 
 
+def upgrade_bytes(path):
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    return ("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n"
+            "Upgrade: websocket\r\nOrigin: http://127.0.0.1\r\n"
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n"
+            % (path, key)).encode("ascii")
+
+
+def upgrade_then_reset(port, read_101):
+    """Send a valid upgrade, then abort with a TCP reset (SO_LINGER 0), right
+    away or after the 101 arrived."""
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+        s.settimeout(3.0)
+        s.sendall(upgrade_bytes("/ws/count"))
+        if read_101:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                c = s.recv(4096)
+                if not c:
+                    break
+                buf += c
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.close()
+    except OSError:
+        pass
+
+
+def test_handler_lifecycle(srv):
+    print("\n[handler lifecycle] every handler the factory creates gets exactly one Stop()")
+    import concurrent.futures
+    before = parse_counters(http_get(srv.port, "/api/stats"))
+    check(before != {}, "counters readable (%r)" % (before,))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(lambda i: upgrade_then_reset(srv.port, i % 2 == 1), range(300)))
+    # Normal endings: a close frame, Handle() returning false, a plain TCP close.
+    for how in ("close", "quit", "fin"):
+        for _ in range(5):
+            c = WsClient(srv.port, path="/ws/count")
+            if how == "close":
+                c.send(0x8, close_payload(1000))
+                c.read_until_close()
+            elif how == "quit":
+                c.send_text("quit")
+                c.read_until_close()
+            c.close()
+    # Stop() runs on the cleanup thread and the handler is destroyed after it:
+    # wait until every created handler has been stopped and destroyed.
+    deadline = time.time() + 10.0
+    while True:
+        now = parse_counters(http_get(srv.port, "/api/stats"))
+        d = dict((k, now.get(k, 0) - before.get(k, 0)) for k in now)
+        if (d.get("stopped") == d.get("created") and d.get("destroyed") == d.get("created")) \
+                or time.time() > deadline:
+            break
+        time.sleep(0.2)
+    check(d.get("created", 0) >= 15, "handlers were created (%d)" % d.get("created", 0))
+    check(d.get("stopped") == d.get("created"),
+          "every created handler got Stop() (%r)" % (d,))
+    check(d.get("stopped_twice") == 0, "no handler got Stop() twice")
+    check(d.get("destroyed_unstopped") == 0, "no handler was destroyed without Stop()")
+    check(d.get("destroyed") == d.get("created"), "no handler leaked (all destroyed)")
+
+
+def final_counters(srv):
+    """Wait for the server process to exit, then return its FINAL counters."""
+    try:
+        srv.proc.wait(timeout=30)
+    except Exception:
+        pass
+    time.sleep(0.3)  # let the drain thread pick up the last line
+    final = [l for l in getattr(srv, "lines", []) if l.startswith("FINAL ")]
+    return parse_counters(final[0][6:]) if final else None
+
+
+def shutdown_before_response(exe, request, wait_ms):
+    """Send request (a WebSocket upgrade or an SSE GET) whose handler starts a
+    server shutdown and waits wait_ms so it runs before the response task.
+    Returns (window hit, FINAL counters). The window was hit when the client
+    got no response at all: the connection was stopped before its 101 or SSE
+    headers were written."""
+    srv = Server(exe, 0, wait_ms)
+    try:
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+        s.settimeout(5.0)
+        s.sendall(request)
+        got = b""
+        try:
+            while True:
+                c = s.recv(4096)
+                if not c:
+                    break
+                got += c
+        except OSError:
+            pass
+        s.close()
+        return not got.startswith(b"HTTP/1.1"), final_counters(srv)
+    finally:
+        srv.stop()
+
+
+def check_shutdown_case(exe, label, request):
+    hit, c = False, None
+    for wait_ms in (300, 800, 2000):
+        hit, c = shutdown_before_response(exe, request, wait_ms)
+        if hit:
+            break
+    check(hit, "%s: the shutdown reached the connection before its response" % label)
+    check(c is not None and c.get("created") == 1 and c.get("stopped") == 1
+          and c.get("stopped_twice") == 0,
+          "%s: the handler got exactly one Stop() (%r)" % (label, c))
+    check(c is not None and c.get("stopped_after_shutdown") == 0,
+          "%s: Stop() came from the shutdown itself, not a later fallback" % label)
+    check(c is not None and c.get("stopped_unstarted") == 0 and c.get("destroyed_unstopped") == 0,
+          "%s: Start() ran first, and the handler was not destroyed without Stop()" % label)
+
+
+def test_stop_before_response(exe):
+    print("\n[handler lifecycle] server shutdown before the 101 response or the SSE "
+          "headers are written")
+    check_shutdown_case(exe, "websocket", upgrade_bytes("/ws/stopsrv"))
+    check_shutdown_case(exe, "sse", b"GET /sse/stopsrv HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+
+
+def test_stop_from_handler_stop(exe):
+    print("\n[handler lifecycle] cWebem::Stop() called from a handler's Stop() on the "
+          "cleanup thread")
+    srv = Server(exe, 0)
+    try:
+        first = WsClient(srv.port, path="/ws/stopinstop")
+        second = WsClient(srv.port, path="/ws/count")
+        check(first.upgraded and second.upgraded, "both connections upgraded")
+        # The first handler's Stop() waits 300 ms, so the second one's cleanup
+        # is queued behind it when that Stop() shuts the server down.
+        first.close()
+        time.sleep(0.1)
+        second.close()
+        c = final_counters(srv)
+        check(srv.proc.returncode == 0 and c is not None,
+              "the server shut down and exited cleanly (exit code %r)" % (srv.proc.returncode,))
+        check(c is not None and c.get("created") == 2 and c.get("stopped") == 2
+              and c.get("stopped_twice") == 0 and c.get("destroyed_unstopped") == 0,
+              "both handlers got exactly one Stop() (%r)" % (c,))
+        check(c is not None and c.get("stopped_after_shutdown") == 0,
+              "the queued one ran within that cWebem::Stop(), not later")
+    finally:
+        srv.stop()
+
+
+def test_nested_stop_at_shutdown(exe):
+    print("\n[handler lifecycle] cWebem::Stop() called from a handler's Stop() that the "
+          "shutdown runs on the io thread")
+    srv = Server(exe, 0)
+    try:
+        # Several open connections, so the shutdown still has some to stop
+        # after the one whose handler calls cWebem::Stop() again.
+        clients = [WsClient(srv.port, path="/ws/count") for _ in range(3)]
+        clients.insert(1, WsClient(srv.port, path="/ws/stopinstop"))
+        clients += [WsClient(srv.port, path="/ws/count") for _ in range(3)]
+        check(all(c.upgraded for c in clients), "all connections upgraded")
+        http_get(srv.port, "/api/shutdown")
+        c = final_counters(srv)
+        check(srv.proc.returncode == 0 and c is not None,
+              "the server shut down and exited cleanly (exit code %r)" % (srv.proc.returncode,))
+        check(c is not None and c.get("created") == 7 and c.get("stopped") == 7
+              and c.get("stopped_twice") == 0 and c.get("destroyed_unstopped") == 0,
+              "every handler got exactly one Stop() (%r)" % (c,))
+        for cl in clients:
+            cl.close()
+    finally:
+        srv.stop()
+
+
+def test_cleanup_queued_at_shutdown(exe):
+    print("\n[handler lifecycle] a Stop() queued just before the shutdown still runs")
+    srv = Server(exe, 0)
+    try:
+        slow = WsClient(srv.port, path="/ws/slowstop")
+        quick = WsClient(srv.port, path="/ws/count")
+        check(slow.upgraded and quick.upgraded, "both connections upgraded")
+        # The slow handler's Stop() (600 ms) keeps the cleanup thread busy, so
+        # the quick handler's cleanup is still queued when the shutdown comes.
+        # Only on POSIX is that queued task left unrun by the stopped cleanup
+        # thread; the Windows io_context runs tasks queued ahead of stop(), so
+        # there this case passes with or without the drain in cWebem::Stop().
+        slow.close()
+        time.sleep(0.1)
+        quick.close()
+        time.sleep(0.1)
+        http_get(srv.port, "/api/shutdown")
+        c = final_counters(srv)
+        check(c is not None and c.get("created") == 2 and c.get("stopped") == 2
+              and c.get("stopped_twice") == 0,
+              "both handlers got exactly one Stop() (%r)" % (c,))
+        check(c is not None and c.get("stopped_after_shutdown") == 0
+              and c.get("destroyed_unstopped") == 0,
+              "the queued one ran during the shutdown, none destroyed without Stop()")
+    finally:
+        srv.stop()
+
+
 def ignore_pings(port, seconds, result, key):
     """Open a socket and read without ever answering a ping. Records whether
     the server dropped us, and after how long."""
@@ -588,7 +820,12 @@ def main():
         test_slow_client(srv)
         test_half_close(srv)
         test_close_grace(srv)
+        test_handler_lifecycle(srv)
         check(srv.alive() and http_ping(srv.port), "server alive and answering HTTP afterwards")
+    test_stop_before_response(exe)
+    test_cleanup_queued_at_shutdown(exe)
+    test_stop_from_handler_stop(exe)
+    test_nested_stop_at_shutdown(exe)
     test_pong_timeout(exe)
     print("\n%d checks, %d failure(s)" % (CHECKS, FAILURES))
     return 1 if FAILURES else 0

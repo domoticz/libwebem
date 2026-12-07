@@ -61,7 +61,28 @@ namespace server {
 		// is closed once that frame has been written.
 		virtual bool Handle(const std::string& packet_data, bool outbound) = 0;
 
-		// Lifecycle
+		// Lifecycle. Start() is called once on the io thread, right after the
+		// factory (and OnUpgrade). Every handler the factory created gets Stop()
+		// exactly once when its connection ends, also when the connection dies
+		// before the 101 response is out. Stop() runs on one of:
+		//   - cWebem's cleanup thread, when a connection ends while the server
+		//     runs;
+		//   - the server io thread, inline, for connections closed by
+		//     cWebem::Stop();
+		//   - the thread calling cWebem::Stop() or ~cWebem, for a cleanup that
+		//     was queued just before the shutdown and had not run yet;
+		//   - the thread that drops the last reference to the connection, as a
+		//     last resort for a connection that was never stopped.
+		// So Stop() must not block on anything the io thread has to do (a write
+		// completing, a handler running on it), must not take a lock its own
+		// writer callers hold, and must not need a lock held by whoever calls
+		// cWebem::Stop() (cWebem::Stop() waits for these Stop() calls). Stop()
+		// may itself call cWebem::Stop(); that shuts the server down without
+		// waiting for the cleanup thread, or returns at once when a shutdown is
+		// already under way. Stop() must not destroy the cWebem (not
+		// supported). Do not rely on Start() having run
+		// when Stop() comes: Start() follows the factory at once, but if
+		// anything between the two throws, Stop() comes without it.
 		virtual void Start() = 0;
 		virtual void Stop() = 0;
 

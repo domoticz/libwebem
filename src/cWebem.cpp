@@ -188,21 +188,106 @@ namespace http {
 		{
 			// Remove reference to CWebServer before its deletion (fix a "pure virtual method called" exception on server termination)
 			mySessionStore = nullptr;
-			// Ensure session cleaner thread is stopped before members are destroyed
+			// Ensure session cleaner thread is stopped before members are destroyed,
+			// and that a handler cleanup it never got to still runs.
 			try
 			{
-				if (!m_io_context.stopped())
+				if (!StopCleanupThread() && m_io_context_thread)
 				{
-					m_io_context.stop();
-				}
-				if (m_io_context_thread)
-				{
-					m_io_context_thread->join();
+					// Destroyed from a task on the cleanup thread itself (from a
+					// handler's Stop()). That is not supported: m_io_context is
+					// destroyed while run() is still on that thread's stack.
+					// Detaching only avoids std::terminate for a joinable thread;
+					// it does not make this case safe.
+					m_io_context_thread->detach();
 					m_io_context_thread.reset();
 				}
 			}
 			catch (...)
 			{
+			}
+			DrainCleanupQueue();
+		}
+
+		bool cWebem::StopCleanupThread()
+		{
+			{
+				// From here on handler cleanups run inline rather than being
+				// queued for a thread that is going away.
+				std::lock_guard<std::mutex> lock(m_cleanup_mutex);
+				m_cleanup_inline = true;
+			}
+			if (!m_io_context.stopped())
+			{
+				m_io_context.stop();
+			}
+			if (!m_io_context_thread)
+				return true;
+			if (m_io_context_thread->get_id() == std::this_thread::get_id())
+			{
+				// Called from a task on the cleanup thread (cWebem::Stop() from a
+				// handler's Stop()). It cannot join itself; run() returns once
+				// that task does, and a later Stop() or ~cWebem joins it.
+				return false;
+			}
+			m_io_context_thread->join();
+			m_io_context_thread.reset();
+			return true;
+		}
+
+		void cWebem::EnqueueCleanup(std::function<void()> task)
+		{
+			{
+				std::lock_guard<std::mutex> lock(m_cleanup_mutex);
+				if (!m_cleanup_inline)
+				{
+					m_cleanup_queue.push_back(std::move(task));
+					boost::asio::post(m_io_context, [this]() { RunOneCleanup(); });
+					return;
+				}
+			}
+			if (m_logger)
+				m_logger->Debug(DebugCategory::WebServer, "WebSocket/SSE: shutting down, running handler cleanup inline");
+			task();
+		}
+
+		void cWebem::RunOneCleanup()
+		{
+			std::function<void()> task;
+			{
+				std::lock_guard<std::mutex> lock(m_cleanup_mutex);
+				if (m_cleanup_queue.empty())
+					return;
+				task = std::move(m_cleanup_queue.front());
+				m_cleanup_queue.pop_front();
+			}
+			task();
+		}
+
+		void cWebem::DrainCleanupQueue()
+		{
+			// Handler cleanups queued before shutdown began but not yet run when
+			// the cleanup thread stopped (it may have been busy with a slow
+			// Stop()) would be destroyed unrun, and their handlers with them,
+			// without Stop(). Run them here. Only these: the session tasks also
+			// posted to m_io_context are left alone (the session store may be
+			// gone by now). Nothing is queued any more (m_cleanup_inline); the
+			// loop also picks up whatever a cleanup itself might have queued.
+			for (;;)
+			{
+				std::deque<std::function<void()>> pending;
+				{
+					std::lock_guard<std::mutex> lock(m_cleanup_mutex);
+					pending.swap(m_cleanup_queue);
+				}
+				if (pending.empty())
+					break;
+				for (auto &task : pending)
+				{
+					// Each task catches its own exceptions; this is a last guard so
+					// one task cannot keep the others from running.
+					try { task(); } catch (...) {}
+				}
 			}
 		}
 
@@ -233,27 +318,36 @@ namespace http {
 		*/
 		void cWebem::Stop()
 		{
-			// Stop session cleaner
+			// Only the first call stops anything. A nested call, from a handler's
+			// Stop() run inline by this one, must not start a second shutdown on
+			// top of the first.
+			if (m_stop_requested.exchange(true))
+				return;
+			// Stop session cleaner. Handlers of connections closed by the server
+			// stop below get their Stop() inline, on the server io thread.
 			try
 			{
-				if (!m_io_context.stopped())
-				{
-					m_io_context.stop();
-				}
-				if (m_io_context_thread)
-				{
-					m_io_context_thread->join();
-					m_io_context_thread.reset();
-				}
+				StopCleanupThread();
 			}
 			catch (...)
 			{
 				if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] exception thrown while stopping session cleaner", GetPort().c_str());
 			}
+			// Called on the cleanup thread (from a handler's Stop()), this does not
+			// wait for it; the drain below still runs the cleanups queued behind.
 			// Stop Web server
 			if (myServer != nullptr)
 			{
 				myServer->stop();
+			}
+			// Cleanups queued before the stop began run now, on this thread.
+			try
+			{
+				DrainCleanupQueue();
+			}
+			catch (...)
+			{
+				if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] exception thrown while running queued handler cleanup", GetPort().c_str());
 			}
 		}
 
@@ -335,28 +429,18 @@ namespace http {
 		{
 			if (!handler)
 				return;
-			// If the session-cleaner io_context has already been stopped (e.g. because
-			// cWebem::Stop() stops it before myServer->stop() triggers connection teardown),
-			// posting to it would silently drop the task and leave the handler — and any
-			// resources it owns, like an encoder subscriber or a colorbar worker thread —
-			// alive until the io_context is destroyed.  Run Stop() inline in that case so
-			// the handler is always cleaned up before cWebem is torn down.
-			if (m_io_context.stopped())
-			{
-				if (m_logger)
-					m_logger->Debug(DebugCategory::WebServer, "WebSocket: io_context stopped, running handler cleanup inline");
-				try { handler->Stop(); } catch (...) {}
-				return;
-			}
+			// Stop() runs on the cleanup thread, or inline once shutdown has begun,
+			// so the handler, and any resources it owns, like an encoder subscriber
+			// or a worker thread, is always cleaned up before cWebem is torn down.
 			if (m_logger)
-				m_logger->Debug(DebugCategory::WebServer, "WebSocket: scheduling async handler cleanup");
-			boost::asio::post(m_io_context, [handler = std::move(handler), logger = m_logger]() {
+				m_logger->Debug(DebugCategory::WebServer, "WebSocket: scheduling handler cleanup");
+			EnqueueCleanup([handler = std::move(handler), logger = m_logger]() {
 				try {
 					handler->Stop();
 				}
 				catch (...) {
 					if (logger)
-						logger->Log(LogLevel::Error, "WebSocket: exception during async handler cleanup");
+						logger->Log(LogLevel::Error, "WebSocket: exception during handler cleanup");
 				}
 			});
 		}
@@ -440,28 +524,15 @@ namespace http {
 		{
 			if (!handler)
 				return;
-			if (m_io_context.stopped())
-			{
-				if (m_logger)
-					m_logger->Debug(DebugCategory::WebServer, "SSE: io_context stopped, running handler cleanup inline");
-				try { handler->Stop(); } catch (...) {}
-				{
-					std::lock_guard<std::mutex> lock(m_sse_handlers_mutex);
-					m_sse_handlers.erase(
-						std::remove(m_sse_handlers.begin(), m_sse_handlers.end(), handler),
-						m_sse_handlers.end());
-				}
-				return;
-			}
 			if (m_logger)
-				m_logger->Debug(DebugCategory::WebServer, "SSE: scheduling async handler cleanup");
-			boost::asio::post(m_io_context, [this, handler = std::move(handler), logger = m_logger]() {
+				m_logger->Debug(DebugCategory::WebServer, "SSE: scheduling handler cleanup");
+			EnqueueCleanup([this, handler = std::move(handler), logger = m_logger]() {
 				try {
 					handler->Stop();
 				}
 				catch (...) {
 					if (logger)
-						logger->Log(LogLevel::Error, "SSE: exception during async handler cleanup");
+						logger->Log(LogLevel::Error, "SSE: exception during handler cleanup");
 				}
 				std::lock_guard<std::mutex> lock(m_sse_handlers_mutex);
 				m_sse_handlers.erase(

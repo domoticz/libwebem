@@ -3,9 +3,9 @@
 #pragma once
 
 #define WEBEM_VERSION_MAJOR 1
-#define WEBEM_VERSION_MINOR 32
+#define WEBEM_VERSION_MINOR 33
 #define WEBEM_VERSION_PATCH 0
-#define WEBEM_VERSION_STRING "1.32.0"
+#define WEBEM_VERSION_STRING "1.33.0"
 
 // Build date (set at compile time)
 #define WEBEM_BUILD_DATE __DATE__

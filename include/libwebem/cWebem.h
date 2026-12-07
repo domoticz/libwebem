@@ -9,6 +9,8 @@
 #include "IWebsocketHandler.h"
 #include "ISseHandler.h"
 #include "session.h"
+#include <atomic>
+#include <deque>
 #include <functional>
 #include <vector>
 #include <memory>
@@ -162,6 +164,13 @@ namespace http
 			       WebServerLogger logger = nullptr);
 			~cWebem();
 			void Run();
+			/// Stop the server. Waits for the Stop() of every WebSocket and SSE
+			/// handler still open or queued for cleanup, so do not call it while
+			/// holding a lock such a Stop() takes. May be called from a handler's
+			/// Stop(): during a shutdown already under way it returns at once, and
+			/// on the cleanup thread it does not wait for that thread. Only the
+			/// first call does anything. Destroying cWebem from a handler's Stop()
+			/// is not supported.
 			void Stop();
 
 			void RegisterPageCode(const char *pageurl, const webem_page_function &fun, bool bypassAuthentication = false);
@@ -534,6 +543,28 @@ namespace http
 			boost::asio::io_context m_io_context;
 			boost::asio::steady_timer m_session_clean_timer;
 			std::shared_ptr<std::thread> m_io_context_thread;
+			/// Handler cleanups (Stop() calls) waiting for the cleanup thread. Kept
+			/// apart from m_io_context so a shutdown can run exactly these, and not
+			/// the session tasks also posted there.
+			std::mutex m_cleanup_mutex;
+			std::deque<std::function<void()>> m_cleanup_queue;
+			/// Set (under m_cleanup_mutex) when shutdown begins: from then on
+			/// handler cleanups run inline instead of being queued.
+			bool m_cleanup_inline = false;
+			/// Set by the first Stop(); a later or nested Stop() (a handler's
+			/// Stop() calling it while the first one runs) returns at once.
+			std::atomic<bool> m_stop_requested{ false };
+			/// Run a handler cleanup on the cleanup thread, or inline once shutdown
+			/// has begun.
+			void EnqueueCleanup(std::function<void()> task);
+			/// Run the oldest queued handler cleanup, if any (cleanup thread).
+			void RunOneCleanup();
+			/// Stop the cleanup thread. Returns false when called on that thread
+			/// itself (cWebem::Stop() from a handler's Stop()): then it is not
+			/// joined, it ends once the running task returns.
+			bool StopCleanupThread();
+			/// Run, on the calling thread, every handler cleanup still queued.
+			void DrainCleanupQueue();
 		};
 
 	} // namespace server

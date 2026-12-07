@@ -1,5 +1,44 @@
 # Upgrading libwebem
 
+## 1.33.0: every WebSocket handler gets Stop()
+
+No source change for hosts. The ABI changed (`cWebem` gained members), so the
+version is 1.33.0 and hosts must be rebuilt against the new headers (a host
+that builds the library with it, as a subdirectory, does so anyway). Behavior
+changes:
+
+- **A handler created by the factory always gets `Stop()`, exactly once**,
+  WebSocket and SSE alike. A connection stopped between the factory call and
+  the 101 response (or the SSE headers), a server shutdown at that moment for
+  one, used to skip `Stop()`, and the handler was destroyed without it (an SSE
+  handler stayed in the registry, never stopped).
+- **A cleanup queued just before `cWebem::Stop()` is no longer lost.** It used
+  to be discarded with the cleanup thread when that thread was busy (another
+  handler's slow `Stop()`); it now runs during `cWebem::Stop()` (or `~cWebem`).
+- **Where `Stop()` runs:** on cWebem's cleanup thread when a connection ends
+  while the server runs; inline on the server io thread for connections closed
+  by `cWebem::Stop()`; on the thread calling `cWebem::Stop()` or `~cWebem` for
+  a cleanup queued just before the shutdown; on the thread that drops the last
+  reference, as a last resort for a connection that was never stopped. So
+  `Stop()` must not block on anything the io thread has to do, and must not
+  need a lock held by the code that calls `cWebem::Stop()`, which waits for
+  these `Stop()` calls. A `Stop()` may itself call `cWebem::Stop()`: that
+  shuts the server down and runs the cleanups queued behind it, without
+  waiting for the cleanup thread it runs on. Only the first `cWebem::Stop()`
+  does anything: a nested one, from a handler's `Stop()` that the shutdown
+  runs, returns at once. Destroying the `cWebem` from a handler's `Stop()` is
+  not supported.
+- **A shutdown runs only handler cleanups.** Handler `Stop()` calls now have
+  their own queue; `cWebem::Stop()` and `~cWebem` run what is left of it and
+  leave the session tasks alone, so a session store already destroyed by the
+  host is never called during shutdown.
+- **Do not rely on `Start()` having run when `Stop()` comes.** `Start()` is
+  still called right after the factory, but `Stop()` is the one call every
+  handler is guaranteed. A `Stop()` that tolerates a missing `Start()` and a
+  second call (an idempotent one) stays the safe choice.
+- A connection stopped before its 101 response went out no longer writes that
+  response to the closed socket.
+
 ## 1.32.0: WebSocket close codes, Origin for handlers, pong deadline
 
 The ABI changed (new virtual methods, new members), so the version is 1.32.0.

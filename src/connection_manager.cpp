@@ -154,13 +154,17 @@ namespace server {
 
 void connection_manager::stop_all()
 {
-	for (const auto &con : connections_)
+	// Take the set over first: a connection's stop() runs handler Stop() calls
+	// inline during shutdown, and one of those may reach stop() or stop_all()
+	// again. Iterating connections_ itself would then use a freed iterator.
+	std::set<connection_ptr> to_stop;
+	to_stop.swap(connections_);
+	connection_addresses_.clear();
+	per_ip_counts_.clear();
+	for (const auto &con : to_stop)
 	{
 		con->stop();
 	}
-	connections_.clear();
-	connection_addresses_.clear();
-	per_ip_counts_.clear();
 }
 
 bool connection_manager::reserve_body_bytes(size_t bytes, const std::string &remote_address)

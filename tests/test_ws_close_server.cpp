@@ -23,6 +23,20 @@
 //   /ws/test    TestHandler: overrides OnUpgrade and GetCloseStatus
 //   /ws/legacy  LegacyHandler: only the original three methods
 //   /ws/flood   FloodHandler: pushes 16 KB frames until stopped
+//   /ws/count    CountingHandler: counts Start/Stop/destruction per handler
+//   /ws/slowstop CountingHandler whose Stop() takes 600 ms
+//   /ws/stopinstop CountingHandler whose Stop() waits 300 ms and then shuts
+//                the server down itself, on the cleanup thread
+//   /ws/stopsrv  CountingHandler whose creation also shuts the server down,
+//                so the shutdown reaches the connection before its 101
+//                response is written
+//   /sse/stopsrv the same for an SSE stream (CountingSseHandler), before the
+//                SSE headers are written
+//   /api/shutdown shut the server down
+//   /api/stats   the counters as text
+// After a shutdown the process prints FINAL counters and exits.
+//
+// Usage: test_ws_close_server <port> <ws_pong_timeout> [<shutdown wait ms>]
 //   /api/ping   plain HTTP, to show the server is still alive
 //
 #include <libwebem/cWebem.h>
@@ -171,6 +185,128 @@ private:
 	std::shared_ptr<std::atomic<bool>> stop_;
 };
 
+// Lifecycle counters for the counting handlers. Every handler a factory
+// creates must get exactly one Stop() and must never be destroyed without one.
+std::atomic<int> g_created{ 0 };
+std::atomic<int> g_started{ 0 };
+std::atomic<int> g_stopped{ 0 };
+std::atomic<int> g_stopped_twice{ 0 };
+std::atomic<int> g_stopped_unstarted{ 0 };
+std::atomic<int> g_stopped_after_shutdown{ 0 };
+std::atomic<int> g_destroyed{ 0 };
+std::atomic<int> g_destroyed_unstopped{ 0 };
+
+cWebem *g_server = nullptr;
+std::thread g_stopper;
+std::atomic<bool> g_shutdown_begun{ false };
+// Set right after cWebem::Stop() returns: a Stop() that comes later did not
+// come from the shutdown itself (only from a destructor fallback).
+std::atomic<bool> g_shutdown_returned{ false };
+int g_shutdown_wait_ms = 300;
+
+// Shut the server down from another thread. With wait set, called on the io
+// thread: wait until the shutdown has been asked for and has had time to post
+// its stop task, so that task runs on the io thread before anything the
+// caller posts afterwards (the 101 or SSE header task). The test checks that
+// the window was really hit (the client got no 101 or headers).
+void StartShutdown(bool wait)
+{
+	if (g_stopper.joinable())
+		return;
+	g_stopper = std::thread([]() {
+		g_shutdown_begun = true;
+		g_server->Stop();
+		g_shutdown_returned = true;
+	});
+	if (!wait)
+		return;
+	while (!g_shutdown_begun)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	std::this_thread::sleep_for(std::chrono::milliseconds(g_shutdown_wait_ms));
+}
+
+// Shared by the WebSocket and SSE counting handlers.
+class LifeCounter
+{
+public:
+	LifeCounter() { ++g_created; }
+	~LifeCounter()
+	{
+		++g_destroyed;
+		if (stops_ == 0)
+			++g_destroyed_unstopped;
+	}
+	void OnStart()
+	{
+		started_ = true;
+		++g_started;
+	}
+	void OnStop()
+	{
+		if (++stops_ == 1)
+			++g_stopped;
+		else
+			++g_stopped_twice;
+		if (!started_)
+			++g_stopped_unstarted;
+		if (g_shutdown_returned)
+			++g_stopped_after_shutdown;
+	}
+	bool Stopped() const { return stops_ > 0; }
+
+private:
+	std::atomic<int> stops_{ 0 };
+	std::atomic<bool> started_{ false };
+};
+
+class CountingHandler : public IWebsocketHandler
+{
+public:
+	explicit CountingHandler(int stop_delay_ms = 0, bool stop_server = false)
+		: stop_delay_ms_(stop_delay_ms), stop_server_(stop_server) {}
+	bool Handle(const std::string &msg, bool) override { return msg != "quit"; }
+	void Start() override { life_.OnStart(); }
+	void Stop() override
+	{
+		if (stop_delay_ms_ > 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(stop_delay_ms_));
+		life_.OnStop();
+		if (stop_server_)
+		{
+			// cWebem::Stop() from a handler's Stop(), on the cleanup thread.
+			g_shutdown_begun = true;
+			g_server->Stop();
+			g_shutdown_returned = true;
+		}
+	}
+
+private:
+	int stop_delay_ms_;
+	bool stop_server_;
+	LifeCounter life_;
+};
+
+class CountingSseHandler : public ISseHandler
+{
+public:
+	void Start() override { life_.OnStart(); }
+	void Stop() override { life_.OnStop(); }
+	bool IsAlive() const override { return !life_.Stopped(); }
+
+private:
+	LifeCounter life_;
+};
+
+std::string Counters()
+{
+	return "created=" + std::to_string(g_created) + " started=" + std::to_string(g_started) +
+	       " stopped=" + std::to_string(g_stopped) + " stopped_twice=" + std::to_string(g_stopped_twice) +
+	       " stopped_unstarted=" + std::to_string(g_stopped_unstarted) +
+	       " stopped_after_shutdown=" + std::to_string(g_stopped_after_shutdown) +
+	       " destroyed=" + std::to_string(g_destroyed) +
+	       " destroyed_unstopped=" + std::to_string(g_destroyed_unstopped);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -189,15 +325,22 @@ int main(int argc, char **argv)
 	settings.ws_max_frame_size = 4096;
 	settings.ws_max_message_size = 8192;
 	settings.max_write_queue_bytes = 256 * 1024;
+	if (argc > 3)
+		g_shutdown_wait_ms = static_cast<int>(std::strtol(argv[3], nullptr, 10));
 
-	cWebem server(settings, "./www");
+	// The server lives in this block, so it is destroyed before the FINAL
+	// counters are printed below.
+	{
+	auto server_owner = std::make_unique<cWebem>(settings, "./www");
+	cWebem &server = *server_owner;
+	g_server = &server;
 
 	// CheckAuthentication fails closed when the user table is empty, so
 	// register one user. Password is the MD5 of "test".
 	server.AddUserPassword(1, "test", "098f6bcd4621d373cade4e832627b4f6", "", "",
 			       URIGHTS_ADMIN, 0);
 
-	for (const char *path : { "/ws/test", "/ws/legacy", "/ws/flood" })
+	for (const char *path : { "/ws/test", "/ws/legacy", "/ws/flood", "/ws/count", "/ws/slowstop", "/ws/stopinstop", "/ws/stopsrv" })
 	{
 		server.RegisterPageCode(
 			path, [](WebEmSession &, const request &, reply &) {},
@@ -223,6 +366,66 @@ int main(int argc, char **argv)
 			return std::make_shared<FloodHandler>(std::move(text_writer));
 		});
 
+	server.RegisterWebsocketEndpoint(
+		"/ws/count",
+		[](cWebem *, std::function<void(const std::string &)>,
+		   std::function<void(const std::string &)>, const WebEmSession &) {
+			return std::make_shared<CountingHandler>();
+		});
+	server.RegisterWebsocketEndpoint(
+		"/ws/stopsrv",
+		[](cWebem *, std::function<void(const std::string &)>,
+		   std::function<void(const std::string &)>, const WebEmSession &) {
+			// Runs on the io thread, inside the read handler that answers the
+			// upgrade, before the strand task that writes the 101 is posted.
+			StartShutdown(true);
+			return std::make_shared<CountingHandler>();
+		});
+	server.RegisterWebsocketEndpoint(
+		"/ws/slowstop",
+		[](cWebem *, std::function<void(const std::string &)>,
+		   std::function<void(const std::string &)>, const WebEmSession &) {
+			return std::make_shared<CountingHandler>(600);
+		});
+	server.RegisterWebsocketEndpoint(
+		"/ws/stopinstop",
+		[](cWebem *, std::function<void(const std::string &)>,
+		   std::function<void(const std::string &)>, const WebEmSession &) {
+			return std::make_shared<CountingHandler>(300, true);
+		});
+
+	// The page code runs on the io thread before the strand task that writes
+	// the SSE headers is posted.
+	server.RegisterPageCode(
+		"/sse/stopsrv",
+		[](WebEmSession &session, const request &, reply &rep) {
+			rep.status = reply::sse_stream;
+			rep.sse_session = session;
+			StartShutdown(true);
+		},
+		/*bypassAuthentication=*/true);
+	server.RegisterSseEndpoint(
+		"/sse/stopsrv",
+		[](std::function<void(const std::string &)>, const WebEmSession &, const std::string &) {
+			return std::make_shared<CountingSseHandler>();
+		});
+	server.RegisterPageCode(
+		"/api/shutdown",
+		[](WebEmSession &, const request &, reply &rep) {
+			StartShutdown(false);
+			rep.status = reply::ok;
+			rep.content = "bye";
+		},
+		/*bypassAuthentication=*/true);
+	server.RegisterPageCode(
+		"/api/stats",
+		[](WebEmSession &, const request &, reply &rep) {
+			rep.status = reply::ok;
+			rep.content = Counters();
+			reply::add_header(&rep, "Content-Type", "text/plain");
+		},
+		/*bypassAuthentication=*/true);
+
 	server.RegisterPageCode(
 		"/api/ping",
 		[](WebEmSession &, const request &, reply &rep) {
@@ -236,5 +439,11 @@ int main(int argc, char **argv)
 	std::fflush(stdout);
 
 	server.Run();
+	if (g_stopper.joinable())
+		g_stopper.join();
+	}
+	// The server and everything it still held are gone now.
+	std::printf("FINAL %s\n", Counters().c_str());
+	std::fflush(stdout);
 	return 0;
 }

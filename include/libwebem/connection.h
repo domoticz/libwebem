@@ -62,7 +62,9 @@ namespace http {
 				const server_settings& settings,
 				WebServerLogger logger = nullptr);
 #endif
-			~connection() = default;
+			/// Last-resort cleanup: a websocket handler that stop() never reached
+			/// (the connection was never stopped) gets its Stop() here.
+			~connection();
 
 			/// Get the socket associated with the connection.
 #ifdef WWW_ENABLE_SSL
@@ -304,6 +306,8 @@ namespace http {
 			/// An async read is outstanding (set by read_more, cleared at the start
 			/// of handle_read), so FinishWebsocketClose never starts a second one.
 			bool read_pending_{ false };
+			/// stop() has run. io thread only (stop() and strand_ tasks).
+			bool stopped_{ false };
 
 			/// The manager for this connection.
 			connection_manager& connection_manager_;
