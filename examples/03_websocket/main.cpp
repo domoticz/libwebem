@@ -120,9 +120,6 @@ public:
 
     void Stop() override { std::cout << "[echo] client disconnected\n"; }
 
-    void store_session_id(const http::server::request& /*req*/,
-                          const http::server::reply&   /*rep*/) override {}
-
 private:
     std::function<void(const std::string&)> m_writer;
 };
@@ -248,9 +245,6 @@ public:
         std::cout << "[pubsub] client disconnected\n";
     }
 
-    void store_session_id(const http::server::request& /*req*/,
-                          const http::server::reply&   /*rep*/) override {}
-
     // ------------------------------------------------------------------
     // Called via ForEachHandler to deliver a broadcast to this client.
     // Silently drops the message if this client is not subscribed.
@@ -320,7 +314,9 @@ int main()
     server.RegisterWebsocketEndpoint(
         "/ws/echo",
         [](http::server::cWebem* webem,
-           std::function<void(const std::string&)> writer)
+           std::function<void(const std::string&)> writer,
+           std::function<void(const std::string&)> /*binary_writer*/,
+           const http::server::WebEmSession& /*session*/)
         {
             return std::make_shared<EchoHandler>(webem, std::move(writer));
         },
@@ -331,7 +327,9 @@ int main()
     server.RegisterWebsocketEndpoint(
         "/ws/pubsub",
         [](http::server::cWebem* webem,
-           std::function<void(const std::string&)> writer)
+           std::function<void(const std::string&)> writer,
+           std::function<void(const std::string&)> /*binary_writer*/,
+           const http::server::WebEmSession& /*session*/)
         {
             return std::make_shared<PubSubHandler>(webem, std::move(writer));
         },
