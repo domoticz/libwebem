@@ -417,12 +417,13 @@ def test_slow_client(srv):
     print("\n[slow client] write queue bound -> 1013, then the TCP close")
     c = WsClient(srv.port, path="/ws/flood", timeout=10.0)
     check(c.upgraded, "flood: upgrade accepted")
-    try:
-        c.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    except OSError:
-        pass
-    # Stop reading long enough for the 256 KB queue bound to trip, but less
-    # than the 5 s close grace, then drain.
+    # Stop reading long enough for the kernel buffers and then the 256 KB queue
+    # bound to fill, but less than the 5 s close grace, then drain at full
+    # speed. The receive buffer is left at its default on purpose: shrunk to a
+    # few KB, the window stays that small while draining, and with the
+    # megabytes some kernels buffer on the sending side (Linux send buffer
+    # autotuning) the drain would take longer than the grace, which then
+    # rightly drops the connection before the close frame is out.
     time.sleep(2.5)
     c.s.settimeout(10.0)
     frames, payload = c.read_until_close()
