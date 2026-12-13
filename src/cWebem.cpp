@@ -16,6 +16,7 @@
 #endif
 #include <stdarg.h>
 #include <fstream>
+#include <sys/stat.h>
 #include <sstream>
 #include <cstdlib>
 #include <libwebem/webem_utils.h>
@@ -1044,6 +1045,55 @@ namespace http {
 			{
 				m_webRoot = "/" + webRoot;
 			}
+		}
+
+		void cWebem::AddDocumentOverlay(const std::string &urlPrefix, const std::string &directory)
+		{
+			if (urlPrefix.empty() || directory.empty())
+				return;
+
+			// Both end in a slash, so that "/images/" does not also match "/images2/x"
+			std::string prefix = (urlPrefix[0] == '/') ? urlPrefix : "/" + urlPrefix;
+			if (prefix.back() != '/')
+				prefix += '/';
+			std::string dir = directory;
+			if (dir.back() != '/')
+				dir += '/';
+
+			std::lock_guard<std::mutex> lock(m_configMutex);
+			for (auto &overlay : m_documentOverlays)
+			{
+				if (overlay.first == prefix)
+				{
+					overlay.second = dir;
+					return;
+				}
+			}
+			m_documentOverlays.emplace_back(prefix, dir);
+		}
+
+		bool cWebem::FindDocumentOverlay(const std::string &request_path, std::string &full_path)
+		{
+			std::lock_guard<std::mutex> lock(m_configMutex);
+			for (const auto &overlay : m_documentOverlays)
+			{
+				const std::string &prefix = overlay.first;
+				if ((request_path.size() <= prefix.size()) || (request_path.compare(0, prefix.size(), prefix) != 0))
+					continue;
+
+				const std::string candidate = overlay.second + request_path.substr(prefix.size());
+				// A stylesheet or script may be there only as the .gz which is served in its place
+				for (const std::string &file : { candidate, candidate + ".gz" })
+				{
+					struct stat sb;
+					if ((stat(file.c_str(), &sb) == 0) && ((sb.st_mode & S_IFREG) == S_IFREG))
+					{
+						full_path = candidate;
+						return true;
+					}
+				}
+			}
+			return false;
 		}
 
 		std::string cWebem::ExtractRequestPath(const std::string& original_request_path)

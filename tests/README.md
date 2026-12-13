@@ -29,6 +29,7 @@ This directory holds two kinds of tests:
 | `test_auth_hardening.py` | A malformed `Authorization` header (too few JWT segments, non-JSON payload, an empty `"aud"` array) is rejected without taking the server thread down or hitting undefined behaviour; a validly signed token still authenticates; a wrong signature is rejected. |
 | `test_auth_bypass.py` | The API command whitelist (`RegisterWhitelistCommandsString`) is judged on the same parsed `request::parameters` the page handler dispatches on, not on a raw-URI substring search: a whitelisted command name planted inside another parameter's value (`?foo=?param=logincheck&type=command&param=getsettings`), url-encoded inside a value, or paired with a protected command as a duplicate `param` (in the URI or the form-encoded POST body) does not grant the bypass; a genuinely whitelisted command still works without credentials, including url-encoded, and a valid Basic login still reaches protected commands. |
 | `test_download_leak.py` | Many completed and aborted `download_file` responses do not grow the server's committed memory (the per-download 16 KB buffer leak); an attachment name containing control characters is rejected as a 500 rather than silently streaming the file with no `Content-Disposition` header. |
+| `test_document_overlay.py` | `AddDocumentOverlay`: a file below the prefix is served from the overlay directory when it is there (also in a subdirectory, and a stylesheet which is there only as its `.gz`) and from the document root when it is not; a path outside the prefix, or one which only begins like it, is not served from the overlay; `..`, encoded or not, does not leave it. |
 | `test_cors.py` | API/page responses carry no CORS header by default; an unlisted Origin gets nothing; an allow-listed Origin is echoed exactly with `Vary: Origin`; static assets are unaffected (still unconditional `*`); a WebSocket upgrade from a foreign Origin is rejected for a trusted-network-authenticated session, including same-origin default-port normalisation. The policy is runtime-switchable via `cWebem::SetCorsPolicy()`: a `*` entry echoes any Origin (never a literal `*`), `cors_allow_trusted_networks` echoes IP-literal origins inside trusted ranges (hostnames never resolved), and both apply to WebSocket upgrades too. |
 | `test_ws_write_race.py` | `WS_Write()` called from an independent application thread while the io thread is tearing a connection down (client RST) does not crash or hang the server under sustained load. This is a stress test, not a proof — MSVC has no ThreadSanitizer, so a clean run demonstrates survival under load, not the absence of a data race. |
 | `test_tls_handshake_timeout.py` | A client that completes the TCP handshake but never sends a TLS ClientHello is dropped near the configured `tls_handshake_timeout` instead of being held open indefinitely (previously bounded only by the 20-minute abandoned-connection timeout). Needs `openssl` at configure time to generate a throwaway self-signed certificate; see below. |
@@ -70,6 +71,7 @@ itself only checks the process exit code, not the count:
 | `test_auth_hardening.py` | 16 |
 | `test_auth_bypass.py` | 36 |
 | `test_download_leak.py` | 12 |
+| `test_document_overlay.py` | 12 |
 | `test_cors.py` | 23 |
 | `test_ws_write_race.py` | 7 |
 | `test_dns_rebinding.py` | 5 |
@@ -78,7 +80,7 @@ itself only checks the process exit code, not the count:
 | `test_tls_handshake_timeout.py` | 7 |
 | `test_https_redirect.py` | 48 |
 
-**1166 checks across 20 suites, 0 failures**, on a clean build.
+**1178 checks across 21 suites, 0 failures**, on a clean build.
 
 ## Running one suite manually
 
@@ -98,6 +100,7 @@ python tests/test_accept_resilience.py  build/tests/test_connection_limits_serve
 python tests/test_auth_hardening.py     build/tests/test_auth_hardening_server
 python tests/test_auth_bypass.py        build/tests/test_auth_bypass_server
 python tests/test_download_leak.py      build/tests/test_download_leak_server
+python tests/test_document_overlay.py   build/tests/test_document_overlay_server
 python tests/test_cors.py               build/tests/test_cors_server
 python tests/test_ws_write_race.py      build/tests/test_ws_write_race_server
 python tests/test_tls_handshake_timeout.py build/tests/test_tls_handshake_timeout_server <cert> <key>

@@ -86,6 +86,12 @@ target_link_libraries(test_auth_bypass_server PRIVATE webem Boost::boost)
 add_executable(test_download_leak_server test_download_leak_server.cpp)
 target_link_libraries(test_download_leak_server PRIVATE webem Boost::boost)
 
+# Server used by test_document_overlay.py: files below a URL prefix are served
+# from an overlay directory when they are there, and otherwise from the document
+# root (cWebem::AddDocumentOverlay).
+add_executable(test_document_overlay_server test_document_overlay_server.cpp)
+target_link_libraries(test_document_overlay_server PRIVATE webem Boost::boost)
+
 # Server used by test_ws_write_race.py. Stress-exercises WS_Write() being called
 # from an application thread (the documented writer-callback pattern) while the
 # io thread tears the same connection down -- the socket concurrency finding
@@ -156,15 +162,17 @@ if(Python3_Interpreter_FOUND)
     webem_add_python_test(test_auth_hardening     test_auth_hardening.py    test_auth_hardening_server)
     webem_add_python_test(test_auth_bypass        test_auth_bypass.py       test_auth_bypass_server)
     webem_add_python_test(test_download_leak      test_download_leak.py     test_download_leak_server)
+    webem_add_python_test(test_document_overlay   test_document_overlay.py  test_document_overlay_server)
     webem_add_python_test(test_cors               test_cors.py              test_cors_server)
     webem_add_python_test(test_ws_write_race      test_ws_write_race.py     test_ws_write_race_server)
     webem_add_python_test(test_dns_rebinding             test_dns_rebinding.py             test_dns_rebinding_server)
     webem_add_python_test(test_initial_request_timeout   test_initial_request_timeout.py   test_initial_request_timeout_server)
     webem_add_python_test(test_ws_close                  test_ws_close.py                  test_ws_close_server)
 else()
-    message(STATUS "webem tests: Python 3 interpreter not found -- the 11 Python-driven "
+    message(STATUS "webem tests: Python 3 interpreter not found -- the 12 Python-driven "
                     "integration tests (test_connection_limits, test_proxy_trust, "
                     "test_accept_resilience, test_auth_hardening, test_auth_bypass, test_download_leak, "
+                    "test_document_overlay, "
                     "test_cors, test_ws_write_race, test_dns_rebinding, "
                     "test_initial_request_timeout, test_ws_close) will not be registered with ctest. "
                     "Install Python 3 and re-run cmake to enable them.")
