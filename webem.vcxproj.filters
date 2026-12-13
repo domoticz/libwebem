@@ -106,6 +106,9 @@
     <ClInclude Include="include\libwebem\header.h">
       <Filter>Header Files\HTTP</Filter>
     </ClInclude>
+    <ClInclude Include="include\libwebem\redirect.h">
+      <Filter>Header Files\HTTP</Filter>
+    </ClInclude>
     <ClInclude Include="include\libwebem\reply.h">
       <Filter>Header Files\HTTP</Filter>
     </ClInclude>

@@ -215,6 +215,7 @@
     <ClInclude Include="include\libwebem\IWebsocketHandler.h" />
     <ClInclude Include="include\libwebem\libwebem.h" />
     <ClInclude Include="src\mime_types.h" />
+    <ClInclude Include="include\libwebem\redirect.h" />
     <ClInclude Include="include\libwebem\reply.h" />
     <ClInclude Include="include\libwebem\request.h" />
     <ClInclude Include="include\libwebem\request_handler.h" />

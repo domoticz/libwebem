@@ -3,7 +3,7 @@
 This directory holds two kinds of tests:
 
 - **Unit tests** (`webem_tests`, `webem_test_http_framing`, `webem_test_session_lifetime`,
-  `webem_test_hash_and_reply`, `webem_test_response_headers`) — standalone executables,
+  `webem_test_hash_and_reply`, `webem_test_response_headers`, `webem_test_https_redirect`) - standalone executables,
   each with its own `main()` and a lightweight `CHECK()` macro harness (no external test
   framework). They exercise the library in-process: parsing, framing, hashing, session
   bookkeeping, header/CORS primitives.
@@ -22,6 +22,7 @@ This directory holds two kinds of tests:
 | `webem_test_session_lifetime` | Sessions are handed out by value, never by pointer into the locked map (no use-after-free under concurrent read/renew/clear); `TouchSessionExpiry`'s renewal thresholds; the per-instance, locked, size-capped remote-client tracking map (bounded inline, not only after a periodic sweep, and evicted oldest-by-last-seen rather than by map key). |
 | `webem_test_hash_and_reply` | `request::print()` returns each request's own parameters rather than a cached first result; `ConstantTimeEquals` never treats two empty inputs as equal; hash functions match known vectors; `reply::set_content_from_file` succeeds on a real file and fails cleanly (no throw) on a missing one. |
 | `webem_test_response_headers` | `reply::add_header`/`add_header_attachment`/`set_download_file` reject embedded control characters (CRLF header injection, including via a user-supplied download attachment name) instead of emitting them; `add_cors_headers` never echoes an unlisted Origin or emits a bare `*`, and adds `Vary: Origin` only when it does echo one. |
+| `webem_test_https_redirect` | The byte-level logic behind `ssl_server_settings::redirect_plain_http` (`redirect.h`): first-byte classification (0x16 is TLS, a letter is HTTP, anything else is closed); 301 for GET/HEAD and 308 for other methods; the Location keeps path and query and uses the Host port when it is 1..65535 (a port mapping), else the listening port (no port, out of range, non-numeric, or a Host that is not used); the incremental head-end search finds the end at every split and with one-byte segments without rescanning; a Host that fails the character whitelist (bare IPv6, `/`, `@`, spaces, non-ASCII, over-long) or is outside `allowed_hosts` is never echoed, the local address is used instead (IPv6 bracketed, IPv4-mapped shown as IPv4, zone id dropped); IPv6 literals keep their brackets; a malformed request line, absolute-form/`*`/CONNECT targets, raw CR/LF/NUL (response splitting), a duplicate Host and a head over 8 KiB all get a 400 with no Location. |
 | `test_connection_limits.py` | End-to-end: the per-connection request budget closes a keep-alive connection at the configured count and advertises it honestly; the global connection cap refuses excess connections and frees slots on close; the per-address cap is disabled by default (so a reverse-proxy deployment isn't throttled) and enforced when configured; a client that stops reading a push feed is dropped once the write-queue bound is hit; a POST body dribbled across many small, delayed TCP writes still parses completely and correctly. |
 | `test_proxy_trust.py` | The rightmost entry in a forwarded-header chain is trusted, never the leftmost (the client-controlled end); a forged loopback/link-local/unspecified address is filtered out of the chain rather than falling back to the trusted proxy's own address; private-range addresses are not filtered (they're legitimate LAN clients); `Forwarded:` header parsing handles RFC 7239 forms including the `for=` precedence case. |
 | `test_accept_resilience.py` | The accept loop keeps re-arming itself after accept-time errors (a connection reset before accept, or exceeding the connection cap) instead of silently dying and leaving the listener unreachable until a restart. |
@@ -31,6 +32,7 @@ This directory holds two kinds of tests:
 | `test_cors.py` | API/page responses carry no CORS header by default; an unlisted Origin gets nothing; an allow-listed Origin is echoed exactly with `Vary: Origin`; static assets are unaffected (still unconditional `*`); a WebSocket upgrade from a foreign Origin is rejected for a trusted-network-authenticated session, including same-origin default-port normalisation. The policy is runtime-switchable via `cWebem::SetCorsPolicy()`: a `*` entry echoes any Origin (never a literal `*`), `cors_allow_trusted_networks` echoes IP-literal origins inside trusted ranges (hostnames never resolved), and both apply to WebSocket upgrades too. |
 | `test_ws_write_race.py` | `WS_Write()` called from an independent application thread while the io thread is tearing a connection down (client RST) does not crash or hang the server under sustained load. This is a stress test, not a proof — MSVC has no ThreadSanitizer, so a clean run demonstrates survival under load, not the absence of a data race. |
 | `test_tls_handshake_timeout.py` | A client that completes the TCP handshake but never sends a TLS ClientHello is dropped near the configured `tls_handshake_timeout` instead of being held open indefinitely (previously bounded only by the 20-minute abandoned-connection timeout). Needs `openssl` at configure time to generate a throwaway self-signed certificate; see below. |
+| `test_https_redirect.py` | `redirect_plain_http` against a real TLS listener. On: plain GET/HEAD get 301 and POST (with a 64 KiB body, not reset) gets 308 to the same path and query, a Host port is kept (port mapping) and an out-of-range or non-numeric one falls back to the real port, a head sent one byte per segment is answered, a forged Host is replaced by the local address, an IPv6 Host keeps its brackets, a missing Host falls back to the local address, a malformed or over-long request gets 400, a non-HTTP first byte is closed at once, a silent client and a client dripping its head a byte at a time are both dropped by the one handshake deadline, urllib follows the redirect to https and gets 200, and TLS GET and POST keep working. With `allowed_hosts` set, a listed Host is used and one outside the list gets the local address and port; that server also runs ECDHE-only ciphers with no DH file. No error is logged at startup with an empty DH file path, while a missing DH file still logs one. Off: plain HTTP gets no HTTP response (the TLS layer closes it), the handshake timeout still applies and TLS works. Uses the same throwaway certificate as `test_tls_handshake_timeout.py`. |
 | `test_ws_close.py` | The WebSocket close handshake: a client close frame is answered with its own status code and the TCP connection closed promptly; a handler returning false closes with `GetCloseStatus()` (1000 by default, also for a handler written against the original interface); `WebsocketUpgradeInfo::close` works from an application thread and from `OnUpgrade()` before the 101, keeps frame order and ignores a second close; `OnUpgrade()` sees Origin, Host and path; nothing ever follows a close frame (also after a close from `OnUpgrade()` with a greeting written in `Start()`); invalid codes (0 included) become 1000 with the reason kept and long reasons are cut on a UTF-8 boundary; an oversized frame or message gets 1009 and a protocol error 1002, each closed promptly; the server half-closes after its close frame and still takes data from the client; a client that stops reading gets 1013 and one that never reads at all is dropped by the 5 s close grace timer; `ws_pong_timeout` drops a client that ignores the ping and keeps one that answers (any pong counts), and nothing changes with it off. Every handler the factory creates gets exactly one `Stop()` and none is destroyed without it: under a storm of upgrades aborted with a TCP reset, on normal closes, and when the server shuts down before the 101 response or the SSE headers are written (an SSE handler alike), where `Stop()` must come from the shutdown itself, not from a later fallback; a `Stop()` queued for the cleanup thread just before the shutdown still runs, also when a handler's `Stop()` itself calls `cWebem::Stop()`, on the cleanup thread or on the io thread during a shutdown already under way. Takes about 30 s (the server pings after 20 s of silence). |
 
 ## Running everything
@@ -45,7 +47,7 @@ All twelve unit-test and Python-driven suites are registered with `add_test`, so
 the one command that runs the whole thing — nobody needs to know which server binary pairs
 with which Python driver. Python-driven tests are skipped at configure time (with a
 `message(STATUS ...)` explaining why, not a hard failure) if no Python 3 interpreter is
-found; `test_tls_handshake_timeout` is additionally skipped if no `openssl` executable is
+found; `test_tls_handshake_timeout` and `test_https_redirect` are additionally skipped if no `openssl` executable is
 found, or if `WEBEM_ENABLE_SSL` is off.
 
 Expected check counts as of this suite — every unit binary and Python driver prints
@@ -55,23 +57,28 @@ itself only checks the process exit code, not the count:
 
 | Suite | Checks |
 |---|---|
-| `webem_tests` | 276 |
-| `webem_test_http_framing` | 131 |
-| `webem_test_session_lifetime` | 36 |
+| `webem_tests` | 362 |
+| `webem_test_http_framing` | 170 |
+| `webem_test_session_lifetime` | 54 |
 | `webem_test_hash_and_reply` | 26 |
-| `webem_test_response_headers` | 36 |
+| `webem_test_response_headers` | 50 |
+| `webem_test_https_redirect` | 199 |
+| `webem_test_httpoxy` | 4 |
 | `test_connection_limits.py` | 10 |
-| `test_proxy_trust.py` | 11 |
+| `test_proxy_trust.py` | 24 |
 | `test_accept_resilience.py` | 6 |
-| `test_auth_hardening.py` | 13 |
+| `test_auth_hardening.py` | 16 |
 | `test_auth_bypass.py` | 36 |
 | `test_download_leak.py` | 12 |
 | `test_cors.py` | 23 |
 | `test_ws_write_race.py` | 7 |
-| `test_tls_handshake_timeout.py` | 7 |
+| `test_dns_rebinding.py` | 5 |
+| `test_initial_request_timeout.py` | 10 |
 | `test_ws_close.py` | 97 |
+| `test_tls_handshake_timeout.py` | 7 |
+| `test_https_redirect.py` | 48 |
 
-**630 checks across 14 suites, 0 failures**, on a clean build.
+**1166 checks across 20 suites, 0 failures**, on a clean build.
 
 ## Running one suite manually
 
@@ -94,6 +101,7 @@ python tests/test_download_leak.py      build/tests/test_download_leak_server
 python tests/test_cors.py               build/tests/test_cors_server
 python tests/test_ws_write_race.py      build/tests/test_ws_write_race_server
 python tests/test_tls_handshake_timeout.py build/tests/test_tls_handshake_timeout_server <cert> <key>
+python tests/test_https_redirect.py      build/tests/test_https_redirect_server <cert> <key>
 ```
 
 (`.exe` suffix on Windows.) `test_tls_handshake_timeout.py` additionally needs a

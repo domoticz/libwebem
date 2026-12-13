@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(webem VERSION 1.33.0 LANGUAGES CXX)
+project(webem VERSION 1.34.0 LANGUAGES CXX)
 
 include(FetchContent)
 
@@ -76,6 +76,7 @@ set(WEBEM_PUBLIC_HEADERS
     include/libwebem/Base64.h
     include/libwebem/connection.h
     include/libwebem/connection_manager.h
+    include/libwebem/redirect.h
     include/libwebem/cWebem.h
     include/libwebem/header.h
     include/libwebem/IWebServerLogger.h

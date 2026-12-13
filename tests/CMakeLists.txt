@@ -29,6 +29,13 @@ add_executable(webem_test_response_headers test_response_headers.cpp)
 target_link_libraries(webem_test_response_headers PRIVATE webem Boost::boost)
 add_test(NAME webem_test_response_headers COMMAND webem_test_response_headers)
 
+# The pure parse/build part of ssl_server_settings::redirect_plain_http
+# (redirect.h, header-only): first-byte classification, the Host and target
+# whitelists, 301/308/400 and the Location. No sockets, no SSL needed.
+add_executable(webem_test_https_redirect test_https_redirect.cpp)
+target_link_libraries(webem_test_https_redirect PRIVATE webem Boost::boost)
+add_test(NAME webem_test_https_redirect COMMAND webem_test_https_redirect)
+
 # Regression test for the httpoxy class of bugs (CVE-2016-5385): a "Proxy:" request
 # header must not become HTTP_PROXY in the PHP/CGI child's environment. Calls
 # fastcgi_parser::handlePHP() directly, so it needs src/ (an internal, non-installed
@@ -182,8 +189,8 @@ if(WEBEM_ENABLE_SSL AND Python3_Interpreter_FOUND)
         set(_webem_tls_cert ${_webem_tls_cert_dir}/server.crt)
         set(_webem_tls_key  ${_webem_tls_cert_dir}/server.key)
         if(NOT EXISTS ${_webem_tls_cert} OR NOT EXISTS ${_webem_tls_key})
-            # No DH params: tmp_dh_file_path left empty is a supported,
-            # logged-but-non-fatal configuration (see ssl_server::init() in
+            # No DH params: tmp_dh_file_path left empty is a supported
+            # configuration, logged at debug level (see ssl_server::init() in
             # server.cpp), and this test never negotiates a DHE suite on
             # purpose -- it never completes a handshake at all.
             execute_process(
@@ -212,6 +219,18 @@ if(WEBEM_ENABLE_SSL AND Python3_Interpreter_FOUND)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_tls_handshake_timeout.py
                     $<TARGET_FILE:test_tls_handshake_timeout_server> ${_webem_tls_cert} ${_webem_tls_key})
         set_tests_properties(test_tls_handshake_timeout PROPERTIES TIMEOUT 60)
+
+        # ssl_server_settings::redirect_plain_http against a real listener,
+        # using the same throwaway certificate: with the setting on, plain
+        # HTTP on the TLS port gets a redirect while TLS keeps working; with
+        # it off, plain HTTP still fails in the TLS layer (regression guard).
+        add_executable(test_https_redirect_server test_https_redirect_server.cpp)
+        target_link_libraries(test_https_redirect_server PRIVATE webem Boost::boost)
+
+        add_test(NAME test_https_redirect
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_https_redirect.py
+                    $<TARGET_FILE:test_https_redirect_server> ${_webem_tls_cert} ${_webem_tls_key})
+        set_tests_properties(test_https_redirect PROPERTIES TIMEOUT 120)
     endif()
 elseif(NOT WEBEM_ENABLE_SSL)
     message(STATUS "webem tests: WEBEM_ENABLE_SSL is OFF -- test_tls_handshake_timeout "

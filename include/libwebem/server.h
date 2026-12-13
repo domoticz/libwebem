@@ -193,6 +193,11 @@ namespace http
 			void reinit_connection();
 			time_t dhparam_tm_;
 			time_t cert_tm_;
+			/// Hand new_connection_ the allowed_hosts list its plain HTTP redirect
+			/// checks the Host against (only with redirect_plain_http and a
+			/// non-empty list). Built once and shared, not copied per connection.
+			void attach_redirect_allowed_hosts();
+			std::shared_ptr<const std::vector<std::string>> redirect_allowed_hosts_;
 			time_t cert_chain_tm_;
 
 			/// callback for the certficiate passphrase

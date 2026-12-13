@@ -15,6 +15,9 @@
 #include <cstdint>
 #include <deque>
 #include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
 #include "reply.h"
 #include "request.h"
 #include "request_handler.h"
@@ -75,6 +78,16 @@ namespace http {
 
 			/// Start the first asynchronous operation for the connection.
 			void start();
+
+#ifdef WWW_ENABLE_SSL
+			/// The allowed_hosts list a plain HTTP redirect checks the Host
+			/// against (ssl_server_settings::redirect_plain_http). Set by
+			/// ssl_server before start(); one list shared by all connections.
+			void set_redirect_allowed_hosts(std::shared_ptr<const std::vector<std::string>> hosts)
+			{
+				redirect_allowed_hosts_ = std::move(hosts);
+			}
+#endif
 
 			/// Stop all asynchronous operations associated with the connection.
 			void stop();
@@ -384,6 +397,32 @@ namespace http {
 			// the SSL socket
 			std::unique_ptr<ssl_socket> sslsocket_;
 			void handle_handshake(const boost::system::error_code& error);
+
+			/// Plain HTTP on the TLS port (ssl_server_settings::redirect_plain_http).
+			/// Everything below runs on the io thread, between start() and the TLS
+			/// handshake, and is bounded by handshake_timer_ as a whole.
+			/// Copied from ssl_server_settings::redirect_plain_http.
+			bool redirect_plain_http_{ false };
+			/// server_settings::allowed_hosts, shared by every connection of the
+			/// listener (see set_redirect_allowed_hosts); null means none.
+			std::shared_ptr<const std::vector<std::string>> redirect_allowed_hosts_;
+			/// The first byte was a letter: this connection gets a redirect, not TLS.
+			bool plain_redirect_{ false };
+			/// The plain request head read so far (at most kMaxPlainRequestHead bytes).
+			std::string plain_head_;
+			/// Read buffer for the plain request and for draining after the answer.
+			std::vector<char> plain_chunk_;
+			/// Wait until the client has sent something, then peek at its first byte.
+			void start_tls_probe();
+			void handle_tls_probe(const boost::system::error_code& error);
+			void read_plain_head();
+			void handle_plain_head_read(const boost::system::error_code& error, std::size_t bytes_transferred);
+			void write_plain_redirect();
+			void handle_plain_redirect_written(const boost::system::error_code& error);
+			/// After the answer: read and discard until the client closes, so a
+			/// request body still in flight cannot turn the close into a reset that
+			/// destroys the answer before the client reads it.
+			void drain_after_redirect();
 #endif
 
 			/// Logger

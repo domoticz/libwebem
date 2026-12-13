@@ -526,6 +526,31 @@ public:
 	std::string verify_file_path;
 	std::string cipher_list;
 
+	/// Answer plain HTTP that arrives on this TLS port with a redirect to
+	/// https instead of a failed handshake. The first byte of every new
+	/// connection is peeked: 0x16 (a TLS ClientHello) continues with the
+	/// normal handshake; an ASCII letter (an HTTP method) has its request
+	/// head read (at most 8 KiB) and gets "301 Moved Permanently" for GET
+	/// and HEAD, "308 Permanent Redirect" for any other method (so a POST
+	/// keeps its method and body), with Location
+	/// https://<Host>:<port><path and query>, then the connection closes;
+	/// any other first byte closes the connection without an answer.
+	///
+	/// A Host that fails a strict character check, or is not in
+	/// allowed_hosts when that list is set, is replaced by the local address
+	/// the client connected to, so a forged Host is never echoed. The port
+	/// is the one in the Host that is used (1..65535: what the client really
+	/// used, which differs from the local port behind a port mapping), else
+	/// the port the client connected to; ":443" is left out. A malformed
+	/// request gets "400 Bad Request". The whole exchange, the
+	/// wait for the first byte included, runs under tls_handshake_timeout,
+	/// so a silent or slow client is dropped exactly as before; set that
+	/// timeout above 0 when enabling this. See https_redirect in redirect.h.
+	///
+	/// DEFAULTS TO FALSE: the handshake then starts at once, exactly as
+	/// before this setting existed, and plain HTTP fails in the handshake.
+	bool redirect_plain_http{ false };
+
 	ssl_server_settings()
 		: server_settings(true)
 		, ssl_method("tls")
@@ -694,6 +719,7 @@ public:
 		verify_peer = ssl_settings.verify_peer;
 		verify_fail_if_no_peer_cert = ssl_settings.verify_fail_if_no_peer_cert;
 		verify_file_path = server_settings::get_valid_value(verify_file_path, ssl_settings.verify_file_path);
+		redirect_plain_http = ssl_settings.redirect_plain_http;
 	}
 
 	std::string to_string() const override
@@ -710,6 +736,7 @@ public:
 				", verify_peer=" + (verify_peer == true ? "true" : "false") +
 				", verify_fail_if_no_peer_cert=" + (verify_fail_if_no_peer_cert == true ? "true" : "false") +
 				", verify_file_path='" + verify_file_path + "'" +
+				", redirect_plain_http=" + (redirect_plain_http ? "true" : "false") +
 				"]";
 	}
 

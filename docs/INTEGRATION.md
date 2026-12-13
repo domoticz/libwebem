@@ -652,6 +652,34 @@ http::server::cWebem server(ssl_settings, "./www");
 
 SSL certificates and DH parameters are checked for modification on each new incoming connection. Updated certificates are loaded automatically without restarting the server.
 
+`tmp_dh_file_path` may be left empty: the DHE cipher suites are then not available and the ECDHE suites (which need no DH parameters) are used. This is logged at debug level only; a DH file that is configured but missing, or holds no DH parameters, is logged as an error.
+
+#### Plain HTTP on the TLS port
+
+A server that only listens for HTTPS can still answer a user who types `http://host:port/` into a browser: set `redirect_plain_http` (default `false`).
+
+```cpp
+ssl_settings.redirect_plain_http   = true;
+ssl_settings.tls_handshake_timeout = 10;  // the default; must stay above 0
+```
+
+With it on, the server looks at the first byte of every new connection before the TLS handshake:
+
+- `0x16` (a TLS ClientHello): the normal handshake, exactly as without the setting.
+- An ASCII letter (an HTTP method): the request head is read, at most 8 KiB, and answered with a redirect, then the connection is closed. `GET` and `HEAD` get `301 Moved Permanently`; every other method gets `308 Permanent Redirect`, so a client that follows it re-sends a `POST` with its method and body instead of turning it into a `GET`. The `Location` is `https://<host>:<port><path and query>`, and the response carries `Connection: close`.
+- Anything else: the connection is closed without an answer.
+
+How the `Location` is built, and what is refused:
+
+- **Port**: the port in the `Host` header that is used, when it is 1..65535: that is the port the client really used, which differs from the local port behind a port mapping (Docker `-p 8443:443`, a router forward). Otherwise (no port, an out-of-range one, or a `Host` that is not used) the port the client connected to. `:443` is left out.
+- **Host**: the `Host` header when it passes a strict check (letters, digits, `.`, `-`, `_` and an optional `:port`, or a bracketed IPv6 literal, which keeps its brackets), and, when `allowed_hosts` is set, only when it is in that list. Otherwise (no `Host`, an invalid one, one outside `allowed_hosts`) the local address the client connected to is used, so a forged `Host` is never echoed and the redirect cannot point anywhere else.
+- **Path**: the request target must be origin-form (`/path?query`, at most 2048 characters, visible ASCII only, `%` followed by two hex digits). Percent-encoded bytes are copied as they are.
+- **400 Bad Request**: a malformed request line, an absolute-form (`http://...`), `*` or `CONNECT` target, a control character anywhere in the head (CR/LF injection), a duplicate `Host`, or a head that does not end within 8 KiB.
+
+The whole exchange, from the wait for the first byte to the close, runs under `tls_handshake_timeout`, which is not re-armed per read: a silent client or one that sends its request a byte at a time is dropped when it expires, as a client that never finishes the TLS handshake always was. Keep it above 0 when this setting is on (with 0 only the 20-minute abandoned-connection timeout bounds such a client). Redirects are logged at debug level only (`DebugCategory::WebServer`), so a scanner cannot fill the log.
+
+Browsers cache a 301 and a 308 permanently: if the HTTPS port changes later, a browser that saw the old redirect may keep following it until its cache is cleared. A WebSocket client that connects with `ws://` gets the redirect too; browsers do not follow redirects for WebSocket handshakes, which only matters for a page that was itself loaded over plain HTTP.
+
 ---
 
 ### No-Cache Patterns

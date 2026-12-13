@@ -1,5 +1,46 @@
 # Upgrading libwebem
 
+## 1.34.0: optional redirect of plain HTTP on the TLS port
+
+No source change for hosts, and no behavior change unless the new setting is
+turned on. The ABI changed (`ssl_server_settings` and `connection` gained
+members), so the version is 1.34.0 and hosts must be rebuilt against the new
+headers.
+
+New setting:
+
+- `bool ssl_server_settings::redirect_plain_http` (default `false`). With it
+  on, a TLS listener peeks at the first byte of each connection: a TLS
+  ClientHello gets the normal handshake, plain HTTP gets `301` (GET, HEAD) or
+  `308` (other methods) to `https://<host>:<port><path and query>` and the
+  connection is closed, anything else is closed without an answer. The host
+  is the `Host` header only when it passes a strict character check (and
+  `allowed_hosts`, when set); otherwise it is the local address the client
+  connected to. The port is the one in that `Host` (1..65535, so a port
+  mapping such as Docker `-p 8443:443` redirects to the port the client
+  used), else the port the client connected to. A malformed request gets
+  `400`. The whole exchange runs under `tls_handshake_timeout`; keep that
+  above 0. See "Plain HTTP on the TLS port" in `docs/INTEGRATION.md`.
+- `set()` and `to_string()` of `ssl_server_settings` carry the new field.
+
+Also changed:
+
+- An empty `tmp_dh_file_path` no longer logs the error "missing SSL DH file
+  parameter"; it is a valid setup (the DHE suites are not available, ECDHE
+  works) and is now logged at debug level only. A configured DH file that is
+  missing or holds no DH parameters is still logged as an error.
+
+New header:
+
+- `include/libwebem/redirect.h`, header-only, namespace
+  `http::server::https_redirect`: `ClassifyFirstByte`, `FindRequestHeadEnd`
+  and `BuildHttpsRedirect`, the byte-level logic behind the setting, usable
+  and testable without sockets.
+
+With the setting off (the default) the TLS handshake starts at once, exactly
+as in 1.33.0: Domoticz and every other host that does not set it sees no
+change.
+
 ## 1.33.0: every WebSocket handler gets Stop()
 
 No source change for hosts. The ABI changed (`cWebem` gained members), so the

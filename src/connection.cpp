@@ -18,6 +18,8 @@
 #include "mime_types.h"
 #include <libwebem/cWebem.h>
 #include <libwebem/webem_utils.h>
+#include <libwebem/redirect.h>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 
@@ -230,6 +232,11 @@ namespace http {
 			websocket_parser.SetPongCallback([this]() { OnWebsocketPong(); });
 			socket_ = nullptr;
 			sslsocket_ = std::make_unique<ssl_socket>(io_context, context);
+			// The settings of a TLS listener are an ssl_server_settings; anything
+			// else leaves the redirect off.
+			const auto *ssl_settings = dynamic_cast<const ssl_server_settings *>(&settings);
+			if (ssl_settings && ssl_settings->redirect_plain_http)
+				redirect_plain_http_ = true;
 		}
 #endif
 
@@ -302,6 +309,12 @@ namespace http {
 				// connection (socket + ssl_socket + timers) for the full 20-minute
 				// abandoned timeout, so bound the handshake separately.
 				set_handshake_timeout();
+				if (redirect_plain_http_) {
+					// Look at the first byte before choosing TLS or a plain redirect.
+					// The handshake timer above already bounds the wait for it.
+					start_tls_probe();
+					return;
+				}
 				// with ssl, we first need to complete the handshake before reading
 				sslsocket_->async_handshake(boost::asio::ssl::stream_base::server, [self = shared_from_this()](auto &&err) { self->handle_handshake(err); });
 #endif
@@ -460,6 +473,140 @@ namespace http {
 					connection_manager_.stop(shared_from_this());
 				}
 			}
+		}
+
+		void connection::start_tls_probe()
+		{
+			sslsocket_->next_layer().async_wait(boost::asio::ip::tcp::socket::wait_read,
+				[self = shared_from_this()](const boost::system::error_code &err) { self->handle_tls_probe(err); });
+		}
+
+		void connection::handle_tls_probe(const boost::system::error_code& error)
+		{
+			if (stopped_)
+				return; // the handshake timer or a shutdown closed the socket
+			if (error) {
+				connection_manager_.stop(shared_from_this());
+				return;
+			}
+			// Peek, so a TLS ClientHello stays in the socket for the handshake.
+			// Non-blocking for this one call: a readiness report that turns out
+			// to be spurious must never block the io thread.
+			unsigned char first = 0;
+			boost::system::error_code ec;
+			socket().non_blocking(true, ec);
+			std::size_t n = 0;
+			if (!ec)
+				n = sslsocket_->next_layer().receive(boost::asio::buffer(&first, 1), boost::asio::socket_base::message_peek, ec);
+			boost::system::error_code ignored_ec;
+			socket().non_blocking(false, ignored_ec);
+			if (ec == boost::asio::error::would_block || ec == boost::asio::error::try_again) {
+				start_tls_probe();
+				return;
+			}
+			if (ec || n == 0) {
+				connection_manager_.stop(shared_from_this());
+				return;
+			}
+			switch (https_redirect::ClassifyFirstByte(first)) {
+			case https_redirect::FirstByteKind::Tls:
+				sslsocket_->async_handshake(boost::asio::ssl::stream_base::server, [self = shared_from_this()](auto &&err) { self->handle_handshake(err); });
+				return;
+			case https_redirect::FirstByteKind::PlainHttp:
+				plain_redirect_ = true;
+				plain_chunk_.resize(2048);
+				read_plain_head();
+				return;
+			case https_redirect::FirstByteKind::Other:
+			default:
+				if (m_logger) m_logger->Debug(DebugCategory::WebServer, "%s -> neither TLS nor HTTP on the TLS port (first byte 0x%02X), closing",
+					host_remote_endpoint_address_.c_str(), static_cast<unsigned int>(first));
+				connection_manager_.stop(shared_from_this());
+				return;
+			}
+		}
+
+		void connection::read_plain_head()
+		{
+			const std::size_t room = https_redirect::kMaxPlainRequestHead - plain_head_.size();
+			const std::size_t want = room < plain_chunk_.size() ? room : plain_chunk_.size();
+			sslsocket_->next_layer().async_read_some(boost::asio::buffer(plain_chunk_.data(), want),
+				[self = shared_from_this()](const boost::system::error_code &err, std::size_t bytes) { self->handle_plain_head_read(err, bytes); });
+		}
+
+		void connection::handle_plain_head_read(const boost::system::error_code& error, std::size_t bytes_transferred)
+		{
+			if (stopped_)
+				return;
+			// Search only the new bytes (and the 3 before them), so a head sent
+			// in tiny segments is not rescanned from the start on every read.
+			const std::size_t scan_from = https_redirect::HeadScanStart(plain_head_.size());
+			if (bytes_transferred > 0)
+				plain_head_.append(plain_chunk_.data(), bytes_transferred);
+			if (error && error != boost::asio::error::eof) {
+				connection_manager_.stop(shared_from_this());
+				return;
+			}
+			// Answer once the head is complete, the cap is reached (a 400) or the
+			// client stopped sending (eof: whatever arrived is judged as it is).
+			if (error == boost::asio::error::eof
+				|| plain_head_.size() >= https_redirect::kMaxPlainRequestHead
+				|| https_redirect::FindRequestHeadEnd(plain_head_, scan_from) != std::string::npos) {
+				write_plain_redirect();
+				return;
+			}
+			read_plain_head();
+		}
+
+		void connection::write_plain_redirect()
+		{
+			const unsigned long port = std::strtoul(host_local_endpoint_port_.c_str(), nullptr, 10);
+			static const std::vector<std::string> no_hosts;
+			https_redirect::HttpsRedirectResult res = https_redirect::BuildHttpsRedirect(plain_head_,
+				static_cast<unsigned short>(port), host_local_endpoint_address_,
+				redirect_allowed_hosts_ ? *redirect_allowed_hosts_ : no_hosts);
+			if (m_logger) {
+				if (res.status == 400)
+					m_logger->Debug(DebugCategory::WebServer, "%s -> malformed plain HTTP request on the TLS port, answered 400",
+						host_remote_endpoint_address_.c_str());
+				else
+					m_logger->Debug(DebugCategory::WebServer, "%s -> plain HTTP request on the TLS port, answered %d with %s",
+						host_remote_endpoint_address_.c_str(), res.status, res.location.c_str());
+			}
+			plain_head_.clear();
+			plain_head_.shrink_to_fit();
+			auto response = std::make_shared<std::string>(std::move(res.response));
+			boost::asio::async_write(sslsocket_->next_layer(), boost::asio::buffer(*response),
+				[self = shared_from_this(), response](const boost::system::error_code &err, std::size_t) { self->handle_plain_redirect_written(err); });
+		}
+
+		void connection::handle_plain_redirect_written(const boost::system::error_code& error)
+		{
+			if (stopped_)
+				return;
+			if (error) {
+				connection_manager_.stop(shared_from_this());
+				return;
+			}
+			// Send FIN, then wait for the client to close its end.
+			boost::system::error_code ignored_ec;
+			socket().shutdown(boost::asio::ip::tcp::socket::shutdown_send, ignored_ec);
+			drain_after_redirect();
+		}
+
+		void connection::drain_after_redirect()
+		{
+			sslsocket_->next_layer().async_read_some(boost::asio::buffer(plain_chunk_.data(), plain_chunk_.size()),
+				[self = shared_from_this()](const boost::system::error_code &err, std::size_t) {
+					if (self->stopped_)
+						return;
+					if (err) {
+						// eof (the client closed) or any error: done
+						self->connection_manager_.stop(self);
+						return;
+					}
+					self->drain_after_redirect();
+				});
 		}
 #endif
 
@@ -1660,6 +1807,16 @@ namespace http {
 				return;
 			if (status_ != WAITING_HANDSHAKE)
 				return; // already progressed; nothing to do
+#ifdef WWW_ENABLE_SSL
+			if (plain_redirect_) {
+				// A plain HTTP client that did not finish its request head, or did
+				// not close after the redirect: debug only, like the redirect itself.
+				if (m_logger) m_logger->Debug(DebugCategory::WebServer, "%s -> plain HTTP connection on the TLS port not finished within %d seconds, dropping connection",
+					host_remote_endpoint_address_.c_str(), tls_handshake_timeout_);
+				connection_manager_.stop(shared_from_this());
+				return;
+			}
+#endif
 			// Throttled per address like a rejected request: a client that never finishes
 			// the handshake could otherwise add a line for every connection it opens
 			if (m_logger)

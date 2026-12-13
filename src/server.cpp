@@ -397,7 +397,9 @@ void ssl_server::init_connection() {
 
 	// Load DH parameters
 	if (settings_.tmp_dh_file_path.empty()) {
-		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL DH file parameter", settings_.listening_port.c_str());
+		// No DH file is a valid choice: the DHE suites are then simply not
+		// offered and ECDHE (no DH parameters needed) still works.
+		if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] no SSL DH parameters file configured, DHE cipher suites disabled", settings_.listening_port.c_str());
 	} else if (!stat(settings_.tmp_dh_file_path.c_str(), &st)) {
 		dhparam_tm_ = st.st_mtime;
 
@@ -414,6 +416,16 @@ void ssl_server::init_connection() {
 		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL DH parameters file %s!", settings_.listening_port.c_str(), settings_.tmp_dh_file_path.c_str());
 	}
 	new_connection_.reset(new connection(io_context_, connection_manager_, request_handler_, timeout_, context_, settings_, m_logger));
+	attach_redirect_allowed_hosts();
+}
+
+void ssl_server::attach_redirect_allowed_hosts()
+{
+	if (!settings_.redirect_plain_http || settings_.allowed_hosts.empty())
+		return;
+	if (!redirect_allowed_hosts_)
+		redirect_allowed_hosts_ = std::make_shared<const std::vector<std::string>>(settings_.allowed_hosts);
+	new_connection_->set_redirect_allowed_hosts(redirect_allowed_hosts_);
 }
 
 void ssl_server::reinit_connection()
@@ -470,6 +482,7 @@ void ssl_server::reinit_connection()
 	// Always produce the next pending connection, even if the reload above failed:
 	// do_accept() is about to hand its socket to async_accept.
 	new_connection_.reset(new connection(io_context_, connection_manager_, request_handler_, timeout_, context_, settings_, m_logger));
+	attach_redirect_allowed_hosts();
 }
 
 /**

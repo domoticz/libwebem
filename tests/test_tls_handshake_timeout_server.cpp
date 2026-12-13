@@ -50,7 +50,7 @@ int main(int argc, char **argv)
 	settings.tls_handshake_timeout = static_cast<int>(std::strtol(argv[2], nullptr, 10));
 
 	// Self-signed test certificate; no DH params needed (tmp_dh_file_path
-	// left empty is a supported, logged-but-non-fatal configuration -- see
+	// left empty is a supported configuration, logged at debug level -- see
 	// ssl_server::init() in server.cpp) since nothing here negotiates a
 	// DHE cipher suite deliberately.
 	settings.cert_file_path = argv[3];
