@@ -4,7 +4,7 @@ A lightweight, embeddable C++17 HTTP/HTTPS/WebSocket server library built on Boo
 
 ## Features
 
-- **HTTP/1.1** server with static file serving from a configurable document root
+- **HTTP/1.1** server with static file serving from a configurable document root, and from a directory of their own for the files which the application writes (`AddDocumentOverlay()`; see [docs/INTEGRATION.md](docs/INTEGRATION.md#files-the-application-writes))
 - **HTTPS/TLS** support via OpenSSL (optional, enabled at compile time), with an opt-in redirect of plain HTTP that arrives on the TLS port to the same path over https, on the port the client used (`ssl_server_settings::redirect_plain_http`, off by default; see [docs/INTEGRATION.md](docs/INTEGRATION.md#plain-http-on-the-tls-port))
 - **WebSocket** support (RFC 6455) with multiple endpoint routing on different URL paths, close status codes chosen by the handler, and an optional pong deadline
 - **Session management** with a pluggable session store interface (in-memory by default)

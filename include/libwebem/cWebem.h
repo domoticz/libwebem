@@ -222,6 +222,23 @@ namespace http
 			std::string ExtractRequestPath(const std::string &original_request_path);
 			bool IsBadRequestPath(const std::string &original_request_path);
 
+			/// Serve the files below a URL prefix from another directory as well
+			/// as from the document root. A file which is in @p directory is
+			/// served from there; one which is not is looked for in the document
+			/// root as before. This is for the files which an application writes
+			/// while it runs, so that the document root can be read-only.
+			///
+			/// @p urlPrefix is a request path below the web root, such as
+			/// "/images/", and the rest of the request path is looked up below
+			/// @p directory. It has no effect on a document root which is a zip
+			/// file.
+			void AddDocumentOverlay(const std::string &urlPrefix, const std::string &directory);
+			/// The file which a request path names in an overlay directory, in
+			/// @p full_path. Returns false, leaving @p full_path alone, when no
+			/// overlay has it. @p request_path must have passed
+			/// IsBadRequestPath() and ExtractRequestPath().
+			bool FindDocumentOverlay(const std::string &request_path, std::string &full_path);
+
 			bool GenerateJwtToken(std::string &jwttoken, const std::string &clientid, const std::string &user, const uint32_t exptime, const Json::Value jwtpayload = "", const std::string &issuer = "");
 			bool FindAuthenticatedUser(std::string &user, const request &req, reply &rep);
 			bool CheckVHost(const request &req);
@@ -505,6 +522,8 @@ namespace http
 			std::shared_ptr<server_base> myServer;
 			// root of url
 			std::string m_webRoot;
+			/// URL prefix and directory of each overlay, guarded by m_configMutex
+			std::vector<std::pair<std::string, std::string>> m_documentOverlays;
 			/// sessions management
 			std::mutex m_sessionsMutex;
 

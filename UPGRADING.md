@@ -1,5 +1,21 @@
 # Upgrading libwebem
 
+## 1.35.0: an overlay directory for the files the application writes
+
+No source change for hosts, and no behavior change unless the new function is
+called. The ABI changed (`cWebem` gained a member), so the version is 1.35.0
+and hosts must be rebuilt against the new headers.
+
+New function:
+
+- `void cWebem::AddDocumentOverlay(const std::string &urlPrefix, const
+  std::string &directory)`. A request below `urlPrefix` (for example
+  `/images/`) is looked for in `directory` first, and in the document root
+  when it is not there. It is for the files which a host writes while it runs,
+  so that the document root can be read-only or replaced on an upgrade. A
+  stylesheet or script which is in the directory only as its `.gz` is served
+  from that. It has no effect on a document root which is a zip file.
+
 ## 1.34.0: optional redirect of plain HTTP on the TLS port
 
 No source change for hosts, and no behavior change unless the new setting is
