@@ -31,6 +31,10 @@ typedef struct _tWebEmSession
 	bool        rememberme   = false;
 	bool        isnew        = false;
 	bool        istrustednetwork = false;
+	// Set by the server for each request: true when the session cookie (not a
+	// trusted network address or an Authorization header) authenticated it.
+	bool        cookieauthenticated = false;
+	bool        trustednetworkallowed = true;	// false: proxy headers present but unusable, the address confers no trust
 } WebEmSession;
 
 } // namespace server

@@ -126,6 +126,9 @@ struct reply
   static bool add_header_attachment(reply *rep, const std::string & attachment);
   static void add_header_content_type(reply *rep, const std::string & content_type);
   static void add_security_headers(reply *rep, bool is_tls = false);
+  /// As above, with the given Content-Security-Policy. A Content-Security-Policy
+  /// header that is already present (set by a page handler) is kept.
+  static void add_security_headers(reply *rep, bool is_tls, const std::string &content_security_policy);
   /// Adds Access-Control-Allow-Origin (with Vary: Origin) only when origin is
   /// non-empty and present verbatim in allowed_origins -- an unvalidated Origin is
   /// never echoed. Does nothing otherwise, which is the correct default for an API:

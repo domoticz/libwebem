@@ -499,6 +499,39 @@ public:
 	/// 20-minute abandoned-connection timeout.
 	int ws_pong_timeout{ 0 };
 
+	/// Content-Security-Policy sent with every page, static file and stock
+	/// reply that has not set one itself (a page handler that adds its own
+	/// Content-Security-Policy header keeps it). The default only forbids
+	/// framing by other sites; an application that knows its own pages should
+	/// set a real policy (default-src 'self' and so on).
+	std::string content_security_policy{ "frame-ancestors 'self'" };
+
+	/// When true, a request for a page or an action that was authenticated
+	/// WITHOUT the session cookie (a trusted network address, or Basic
+	/// credentials) is refused with 403 when it comes from another site: a
+	/// Sec-Fetch-Site other than "same-origin" or "none", or, when the browser
+	/// sends no Sec-Fetch-Site, an Origin (or else a Referer) that is neither
+	/// this host nor an allowed CORS origin. The session cookie is SameSite=strict
+	/// and is never sent cross-site, but a browser on a trusted network and
+	/// cached Basic credentials are, so without this any web page the operator
+	/// opens can make the browser fire commands (cross-site request forgery).
+	/// A request without any of these headers is let through when it comes
+	/// from a script or curl, or carries Basic credentials; one that names a
+	/// browser (User-Agent "Mozilla/") is refused. OFF BY DEFAULT for compatibility.
+	bool reject_cross_site_without_cookie{ false };
+
+	/// Optional throttle for credential checks (Basic authentication). Called
+	/// before the password is checked: returning false refuses the attempt
+	/// without checking it. Returning true admits it, and the result hook is
+	/// then always called once with the outcome (the throttle may count the
+	/// attempt at admission and settle it there). remote_host is the client
+	/// address as the server sees it; username is the name as typed (it can
+	/// hold anything, never log it unescaped); trusted_network_allowed is false
+	/// when the request may not use the trust of its address (proxy headers
+	/// present but unusable).
+	std::function<bool(const std::string &remote_host, const std::string &username, bool trusted_network_allowed)> login_attempt_allowed;
+	std::function<void(const std::string &remote_host, const std::string &username, bool success, bool trusted_network_allowed)> login_attempt_result;
+
 	// Optional heartbeat callbacks (set by the application)
 	std::function<void(const std::string& name)> on_heartbeat;
 	std::function<void(const std::string& name)> on_heartbeat_remove;

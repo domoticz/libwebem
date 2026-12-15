@@ -303,10 +303,18 @@ reply reply::stock_reply(reply::status_type status, bool addsecheaders, bool is_
 
 void reply::add_security_headers(reply *rep, bool is_tls)
 {
+	add_security_headers(rep, is_tls, "frame-ancestors 'self'");
+}
+
+void reply::add_security_headers(reply *rep, bool is_tls, const std::string &content_security_policy)
+{
 	if (is_tls)
 		add_header(rep, "Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload", true);
 	add_header(rep, "X-Content-Type-Options", "nosniff", true);
-	add_header(rep, "Content-Security-Policy", "frame-ancestors 'self'", true);
+	// A page that sends its own policy (for example a self-contained document
+	// with inline script) keeps it.
+	if (!content_security_policy.empty())
+		add_header_if_absent(rep, "Content-Security-Policy", content_security_policy);
 	//add_header(rep, "X-XSS-Protection", "1; mode=block", true);	// obsolete thx to CSP
 	//add_header(rep, "X-Frame-Options", "SAMEORIGIN", true);	// obsolete thx to CSP
 }

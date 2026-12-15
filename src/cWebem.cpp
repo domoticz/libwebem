@@ -40,6 +40,38 @@ namespace http {
 			return h ? std::string(h) : std::string();
 		}
 
+		/// A text from the request made safe for one log line: control characters
+		/// (CR/LF would start a forged line) become '?', and it is cut at 64 bytes.
+		static std::string SanitizeForLog(const std::string &text)
+		{
+			std::string out = text.substr(0, 64);
+			for (char &c : out)
+			{
+				const unsigned char u = static_cast<unsigned char>(c);
+				if ((u < 0x20) || (u == 0x7f))
+					c = '?';
+			}
+			return out;
+		}
+
+		/// True for the API endpoint. Takes the DECODED path without the query
+		/// string (what pages are dispatched on), never the raw URI: a substring
+		/// search of the raw URI misses "/%6Ason.htm" and "POST /json.htm" with
+		/// no query string, and finds "/json.htm?" inside any other path's query.
+		static bool IsApiPath(const std::string &decodedPath)
+		{
+			return decodedPath == "/json.htm";
+		}
+
+		/// The decoded request path without the query string and the web root,
+		/// the key pages are dispatched on.
+		static std::string DecodedRequestPath(cWebem *webem, const std::string &uri)
+		{
+			std::string decoded;
+			request_handler::url_decode(uri, decoded);
+			return webem->ExtractRequestPath(decoded);
+		}
+
 		/// Strips a trailing ":80" (isSecure false) or ":443" (isSecure true) from
 		/// a Host-header-shaped "host[:port]" string, leaving anything else
 		/// untouched. Browsers never include the scheme's default port in the
@@ -943,9 +975,12 @@ namespace http {
 			request_handler::url_decode(req.uri, request_path);
 			request_path = ExtractRequestPath(request_path);
 
-			// Determine the file extension.
+			// Determine the file extension. The API answer type is decided on the
+			// decoded path, the same one the page is dispatched on: a raw-URI
+			// match let "/%6Ason.htm?..." or "POST /json.htm" (no query string)
+			// run the API page while the reply was labelled text/html.
 			std::string extension;
-			if (req.uri.find("/json.htm?") != std::string::npos)
+			if (IsApiPath(request_path))
 			{
 				extension = "json";
 			}
@@ -1015,8 +1050,20 @@ namespace http {
 				{
 					reply::add_header(&rep, "Cache-Control", "max-age=3600, public");
 				}
-				reply::add_header_content_type(&rep, strMimeType);
-				reply::add_security_headers(&rep, m_settings.is_secure());
+				// A type the page set itself is kept (a second Content-Type
+				// header would leave the browser to pick one).
+				bool bHaveContentType = false;
+				for (const auto &header : rep.headers)
+				{
+					if (boost::iequals(header.name, "Content-Type"))
+					{
+						bHaveContentType = true;
+						break;
+					}
+				}
+				if (!bHaveContentType)
+					reply::add_header_content_type(&rep, strMimeType);
+				reply::add_security_headers(&rep, m_settings.is_secure(), m_settings.content_security_policy);
 				return true;
 			}
 
@@ -2902,6 +2949,54 @@ namespace http {
 			return true;
 		}
 
+		/// True when a browser sent the request on behalf of a page of another
+		/// site. Browsers name the sender in Sec-Fetch-Site; an older browser
+		/// that does not is judged on Origin, else on Referer. An origin listed
+		/// for CORS counts as this site. A request with none of these headers
+		/// is not cross-site when it comes from a script or curl, but is when
+		/// it names a browser (User-Agent "Mozilla/"): browsers send
+		/// Sec-Fetch-Site on every request over TLS, so a browser request
+		/// without it, Origin and Referer is one whose sender hid itself.
+		static bool IsCrossSiteRequest(cWebem *webem, const request &req)
+		{
+			const bool isSecure = webem->m_settings.is_secure();
+			const std::string origin = GetRequestOrigin(req);
+			const char *fetchSite = request::get_req_header(&req, "Sec-Fetch-Site");
+			if (fetchSite != nullptr)
+			{
+				if (boost::iequals(fetchSite, "same-origin") || boost::iequals(fetchSite, "none"))
+					return false;
+				// "same-site" (another port or sub domain) or "cross-site"
+				return origin.empty() || !webem->IsCorsOriginAllowed(origin);
+			}
+			if (!origin.empty())
+			{
+				if (OriginMatchesRequestHost(req, origin, isSecure, webem->m_settings))
+					return false;
+				return !webem->IsCorsOriginAllowed(origin);
+			}
+			const char *referer = request::get_req_header(&req, "Referer");
+			if ((referer != nullptr) && (*referer != 0))
+			{
+				// The origin part of the address: scheme://host[:port]
+				const std::string ref(referer);
+				const std::size_t schemeEnd = ref.find("://");
+				if (schemeEnd == std::string::npos)
+					return true;
+				const std::string refOrigin = ref.substr(0, ref.find_first_of("/?#", schemeEnd + 3));
+				if (OriginMatchesRequestHost(req, refOrigin, isSecure, webem->m_settings))
+					return false;
+				return !webem->IsCorsOriginAllowed(refOrigin);
+			}
+			// Basic credentials in the request: a page of another site cannot
+			// make a browser add an Authorization header, a script sent it
+			const char *authorization = request::get_req_header(&req, "Authorization");
+			if ((authorization != nullptr) && boost::istarts_with(authorization, "Basic "))
+				return false;
+			const char *userAgent = request::get_req_header(&req, "User-Agent");
+			return (userAgent != nullptr) && boost::istarts_with(userAgent, "Mozilla/");
+		}
+
 		bool cWebemRequestHandler::CheckAuthByPass(const request& req)
 		{
 			//Check if we need to bypass authentication for this request (URL or command)
@@ -2928,6 +3023,10 @@ namespace http {
 			// duplicate std::multimap::find happens to return: the bypass is
 			// granted for the request as a whole, so a request that also names a
 			// command outside the whitelist must not receive it.
+			// The commands are those of the API page: on any other page the
+			// same parameters would open that page without login.
+			if (!IsApiPath(DecodedRequestPath(myWebem, req.uri)))
+				return false;
 			if (request::findValue(&req, "type") != "command")
 				return false;
 
@@ -2970,6 +3069,8 @@ namespace http {
 			session.username = "";
 			session.auth_token = "";
 			session.istrustednetwork = false;
+			session.cookieauthenticated = false;
+			session.trustednetworkallowed = bTrustedNetworkAllowed;
 
 			// Snapshot the user password list under lock to avoid races with AddUserPassword/ClearUserPasswords
 			std::vector<WebUserPassword> userpasswords;
@@ -3026,11 +3127,22 @@ namespace http {
 						if (m_logger) m_logger->Debug(DebugCategory::Auth, "[Auth Check] Basic Authorization header found for OAuth2 endpoint, will be validated by OAuth2 handler");
 						// Don't set session, let OAuth2 code handle it
 					}
-					else if (req.uri.find("/json.htm?") != std::string::npos)	// Exception for the main API endpoint so scripts can execute them with 'just' Basic AUTH
+					else if (IsApiPath(DecodedRequestPath(myWebem, req.uri)))	// Exception for the main API endpoint so scripts can execute them with 'just' Basic AUTH
 					{
 						if (AllowBasicAuth())	// Check if Basic Auth is allowed either over HTTPS or when explicitly enabled
 						{
-							if (CheckUserAuthorization(_ah.user, &_ah))
+							const std::string typedUser = _ah.user;
+							if (myWebem->m_settings.login_attempt_allowed && !myWebem->m_settings.login_attempt_allowed(session.remote_host, typedUser, bTrustedNetworkAllowed))
+							{	// Too many failed attempts: refused without checking the password
+								if (m_logger) m_logger->Debug(DebugCategory::Auth, "[Auth Check] Basic Authorization from %s refused: too many failed attempts", session.remote_host.c_str());
+								session.username = "";
+								session.rights = URIGHTS_NONE;
+								return false;
+							}
+							const bool bAuthorized = CheckUserAuthorization(_ah.user, &_ah);
+							if (myWebem->m_settings.login_attempt_result)
+								myWebem->m_settings.login_attempt_result(session.remote_host, typedUser, bAuthorized, bTrustedNetworkAllowed);
+							if (bAuthorized)
 							{
 								if (m_logger) m_logger->Debug(DebugCategory::Auth, "[Auth Check] Found Basic Authorization for API call: Method %s, Userdata %s, rights %s", _ah.method.c_str(), _ah.user.c_str(), _ah.qop.c_str());
 								session.isnew = false;
@@ -3041,7 +3153,9 @@ namespace http {
 							}
 							else
 							{	// Clear the session as we could be in a Trusted Network BUT have invalid Basic Auth
-								if (m_logger) m_logger->Log(LogLevel::Error, "Failed login attempt from %s for user '%s' (API)", session.remote_host.c_str(), _ah.user.c_str());
+								// The typed name can hold anything, CR/LF included. With a
+								// result hook the application logs (and throttles) it.
+								if (m_logger && !myWebem->m_settings.login_attempt_result) m_logger->Log(LogLevel::Error, "Failed login attempt from %s for user '%s' (API)", session.remote_host.c_str(), SanitizeForLog(typedUser).c_str());
 								session.username = "";
 								session.rights = URIGHTS_NONE;
 								return false;
@@ -3094,6 +3208,7 @@ namespace http {
 					{
 						// session already exists
 						session = oldSession;
+						session.trustednetworkallowed = bTrustedNetworkAllowed;
 					}
 					else
 					{
@@ -3105,6 +3220,7 @@ namespace http {
 					if (checkAuthToken(session))
 					{
 						// user is authenticated
+						session.cookieauthenticated = true;
 						return true;
 					}
 				}
@@ -3112,6 +3228,8 @@ namespace http {
 			else	// No session cookie found
 				session.isnew = true;
 
+			// A stored session copied in above must not carry the flag over
+			session.cookieauthenticated = false;
 			if (session.istrustednetwork)
 				return true;
 
@@ -3356,7 +3474,7 @@ namespace http {
 			if (isPage)
 				myWebem->ParseRequestParameters(requestCopy, /*bIncludeBody=*/false);
 
-			bool isAPI = (isPage && (req.uri.find("/json.htm?") != std::string::npos));
+			bool isAPI = (isPage && IsApiPath(DecodedRequestPath(myWebem, req.uri)));
 			const std::string apiParam = isAPI ? request::findValue(&requestCopy, "param") : std::string();
 			bool isLogout = (isAPI && (apiParam == "dologout"));
 			bool isLogin = (isAPI && (apiParam == "logincheck" || apiParam == "passkeylogin-complete"));
@@ -3425,6 +3543,20 @@ namespace http {
 				if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] Did not find suitable Authorization!", myWebem->GetPort().c_str());
 				send_authorization_request(req, rep);
 				if(bUseRealHost)
+					rep.originHost = realHost;
+				return;
+			}
+
+			// 10b) A page or an action authenticated without the session cookie
+			// (trusted network, Basic credentials) is refused when another site
+			// sent it: the browser adds that kind of authentication to a
+			// forged request by itself, the SameSite cookie it does not.
+			if ((isPage || isAction) && isAuthenticated && !session.cookieauthenticated
+				&& myWebem->m_settings.reject_cross_site_without_cookie && IsCrossSiteRequest(myWebem, req))
+			{
+				if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] Cross-site request without session cookie refused (remote address: %s)", myWebem->GetPort().c_str(), session.remote_host.c_str());
+				rep = reply::stock_reply(reply::forbidden);
+				if (bUseRealHost)
 					rep.originHost = realHost;
 				return;
 			}
