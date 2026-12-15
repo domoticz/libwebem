@@ -2126,18 +2126,29 @@ namespace http {
 				std::lock_guard<std::mutex> lock(myWebem->m_configMutex);
 				userpasswords = myWebem->m_userpasswords;
 			}
+			bool bNameFound = false;
 			for (const auto &my : userpasswords)
 			{
 				if (my.Username == ah->user && my.userrights != URIGHTS_CLIENTID)
 				{
+					bNameFound = true;
 					user = ah->user;	// At least we know it is an existing User
-					if (check_password(ah, my.Password))
+					// The application's own check when it has one (salted hashes)
+					const bool bMatch = myWebem->m_settings.verify_password
+						? (ah->nonce.empty() && !ah->response.empty() && myWebem->m_settings.verify_password(my.Username, my.Password, ah->response))
+						: (check_password(ah, my.Password) != 0);
+					if (bMatch)
 					{
 						ah->qop = std::to_string(my.userrights);
 						return true;
 					}
 				}
 			}
+			// A name nobody has: the application's check still runs (with
+			// nothing stored, so it fails), so the answer takes as long as for
+			// a wrong password and does not tell which names exist.
+			if (!bNameFound && myWebem->m_settings.verify_password && ah->nonce.empty() && !ah->response.empty())
+				myWebem->m_settings.verify_password(ah->user, std::string(), ah->response);
 			return false;
 		}
 

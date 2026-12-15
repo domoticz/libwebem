@@ -532,6 +532,14 @@ public:
 	std::function<bool(const std::string &remote_host, const std::string &username, bool trusted_network_allowed)> login_attempt_allowed;
 	std::function<void(const std::string &remote_host, const std::string &username, bool success, bool trusted_network_allowed)> login_attempt_result;
 
+	/// Optional password check for Basic authentication. When set, it decides
+	/// whether the password sent for username matches the stored value of that
+	/// user, in place of the built-in compare (the stored value as the MD5 hex
+	/// digest of the password). The application can then store salted, slow
+	/// hashes and upgrade old values. password is the plaintext as sent: never
+	/// log it.
+	std::function<bool(const std::string &username, const std::string &stored, const std::string &password)> verify_password;
+
 	// Optional heartbeat callbacks (set by the application)
 	std::function<void(const std::string& name)> on_heartbeat;
 	std::function<void(const std::string& name)> on_heartbeat_remove;
