@@ -270,6 +270,13 @@ void request_handler::handle_request(const request &req, reply &rep, modify_info
 		{
 			request_path = myWebem->ExtractRequestPath(request_path);
 			full_path = doc_root_ + request_path;
+#ifndef WEBSERVER_DONT_USE_ZIP
+			if (!m_bIsZIP)
+#endif
+			{
+				// A file which the application wrote, in place of one from the document root
+				myWebem->FindDocumentOverlay(request_path, full_path);
+			}
 			struct stat sb;
 			int iStat = stat(full_path.c_str(), &sb);
 			if ((iStat == 0) && ((sb.st_mode & S_IFDIR) == S_IFDIR))
