@@ -9,10 +9,13 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Same packages the CI installs. python3 is needed because the integration tests under
-# tests/ are driven by Python scripts that launch the built server binaries.
+# Same packages the CI installs. build-essential is used instead of a bare g++ so that
+# make is present too: the CI runner has make preinstalled, but a clean ubuntu:24.04 image
+# does not, and CMake's default "Unix Makefiles" generator needs it. python3 is needed
+# because the integration tests under tests/ are driven by Python scripts that launch the
+# built server binaries.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates git cmake g++ pkg-config \
+      ca-certificates git cmake build-essential pkg-config \
       libboost-thread-dev libssl-dev zlib1g-dev libjsoncpp-dev \
       python3 openssl \
     && rm -rf /var/lib/apt/lists/*
