@@ -27,9 +27,12 @@ namespace http {
 	namespace server {
 
 		namespace {
-			// Matches the size passed to _buf.prepare() in read_more(). Named so the
+			// Matches the size passed to _buf->prepare() in read_more(). Named so the
 			// slack term in compute_buf_max_size() below documents itself.
 			constexpr std::size_t kReadChunkBytes = 4096;
+
+			/// A request body above this has the receive buffer rebuilt afterwards.
+			constexpr std::size_t kReleaseBufferAbove = 1024 * 1024;
 
 			/// Seconds a websocket may spend closing: from the moment its close
 			/// frame is queued until the client has read it and closed its end.
@@ -107,7 +110,7 @@ namespace http {
 			, ws_pong_timer_(io_context)
 			, connection_manager_(manager)
 			, request_handler_(handler)
-			, _buf(compute_buf_max_size(settings))
+			, _buf(std::in_place, compute_buf_max_size(settings))
 			, buf_parsed_offset_(0)
 			, status_(INITIALIZING)
 			, default_max_requests_(20)
@@ -182,7 +185,7 @@ namespace http {
 			, ws_pong_timer_(io_context)
 			, connection_manager_(manager)
 			, request_handler_(handler)
-			, _buf(compute_buf_max_size(settings))
+			, _buf(std::in_place, compute_buf_max_size(settings))
 			, buf_parsed_offset_(0)
 			, status_(INITIALIZING)
 			, default_max_requests_(20)
@@ -620,7 +623,7 @@ namespace http {
 			std::optional<boost::asio::streambuf::mutable_buffers_type> buf;
 			try
 			{
-				buf.emplace(_buf.prepare(kReadChunkBytes));
+				buf.emplace(_buf->prepare(kReadChunkBytes));
 			}
 			catch (const std::exception&)
 			{
@@ -1125,7 +1128,7 @@ namespace http {
 			if (!error && bytes_transferred > 0)
 			{
 				// ensure written bytes in the buffer
-				_buf.commit(bytes_transferred);
+				_buf->commit(bytes_transferred);
 				boost::tribool result;
 
 				// http variables
@@ -1138,7 +1141,7 @@ namespace http {
 				switch (connection_type)
 				{
 				case ConnectionType::connection_http:
-					begin = static_cast<const char*>(_buf.data().data());
+					begin = static_cast<const char*>(_buf->data().data());
 					{
 						// Resume from wherever the previous callback left off instead of
 						// re-parsing everything buffered so far: request_parser_ and
@@ -1148,7 +1151,7 @@ namespace http {
 						// which is what made a large request's total parsing cost
 						// quadratic in the number of read callbacks it arrived over.
 						const char* parse_pos = begin + buf_parsed_offset_;
-						const char* parse_end = begin + _buf.size();
+						const char* parse_end = begin + _buf->size();
 						try
 						{
 							boost::tie(result, boost::tuples::ignore) = request_parser_.parse(
@@ -1203,7 +1206,14 @@ namespace http {
 							newt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 						}
 
-						_buf.consume(buf_parsed_offset_);
+						_buf->consume(buf_parsed_offset_);
+						// Give the memory of a large body back. Not while a pipelined
+						// request is waiting in the buffer.
+						if ((request_.content_length > static_cast<int>(kReleaseBufferAbove)) && (_buf->size() == 0))
+						{
+							const std::size_t max_size = _buf->max_size();
+							_buf.emplace(max_size);
+						}
 						// The parser's job for this request is done; reset it immediately
 						// so it is ready for the next one. request_ (the parsed data) is
 						// still needed below to build and log the response, so it is reset
@@ -1653,7 +1663,7 @@ namespace http {
 					// dispatched (after a protocol error the rest of the stream is not
 					// even frames). Read and discard until the client closes its end
 					// (EOF below) or ws_close_timer_ gives up on it.
-					_buf.consume(_buf.size());
+					_buf->consume(_buf->size());
 					read_more();
 					break;
 				case ConnectionType::connection_websocket:
@@ -1662,10 +1672,10 @@ namespace http {
 					// arrive in a single async_read_some callback leave frames 2..N stuck
 					// in _buf until the next byte arrives from the network.
 					do {
-						begin = static_cast<const char*>(_buf.data().data());
-						result = websocket_parser.parse((const unsigned char*)begin, _buf.size(), bytes_consumed, keepalive_);
-						_buf.consume(bytes_consumed);
-					} while (keepalive_ && bytes_consumed > 0 && _buf.size() > 0);
+						begin = static_cast<const char*>(_buf->data().data());
+						result = websocket_parser.parse((const unsigned char*)begin, _buf->size(), bytes_consumed, keepalive_);
+						_buf->consume(bytes_consumed);
+					} while (keepalive_ && bytes_consumed > 0 && _buf->size() > 0);
 
 					if (keepalive_) {
 						read_more();

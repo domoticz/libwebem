@@ -128,6 +128,11 @@ target_link_libraries(test_initial_request_timeout_server PRIVATE webem Boost::b
 add_executable(test_ws_close_server test_ws_close_server.cpp)
 target_link_libraries(test_ws_close_server PRIVATE webem Boost::boost)
 
+# Server used by test_uploads.py: multipart uploads through pages and form
+# actions, and the receive buffer after a large one.
+add_executable(test_uploads_server test_uploads_server.cpp)
+target_link_libraries(test_uploads_server PRIVATE webem Boost::boost)
+
 # Integration tests: each Python driver launches its own server binary over a
 # loopback TCP port and exercises it from outside the process, so they cover
 # things the in-process unit tests structurally cannot (real accept()/socket
@@ -161,12 +166,13 @@ if(Python3_Interpreter_FOUND)
     webem_add_python_test(test_dns_rebinding             test_dns_rebinding.py             test_dns_rebinding_server)
     webem_add_python_test(test_initial_request_timeout   test_initial_request_timeout.py   test_initial_request_timeout_server)
     webem_add_python_test(test_ws_close                  test_ws_close.py                  test_ws_close_server)
+    webem_add_python_test(test_uploads                   test_uploads.py                   test_uploads_server)
 else()
-    message(STATUS "webem tests: Python 3 interpreter not found -- the 11 Python-driven "
+    message(STATUS "webem tests: Python 3 interpreter not found -- the 12 Python-driven "
                     "integration tests (test_connection_limits, test_proxy_trust, "
                     "test_accept_resilience, test_auth_hardening, test_auth_bypass, test_download_leak, "
                     "test_cors, test_ws_write_race, test_dns_rebinding, "
-                    "test_initial_request_timeout, test_ws_close) will not be registered with ctest. "
+                    "test_initial_request_timeout, test_ws_close, test_uploads) will not be registered with ctest. "
                     "Install Python 3 and re-run cmake to enable them.")
 endif()
 

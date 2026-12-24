@@ -11,6 +11,7 @@
 #ifndef HTTP_CONNECTION_H
 #define HTTP_CONNECTION_H
 
+#include <optional>
 #include <boost/asio.hpp>
 #include <cstdint>
 #include <deque>
@@ -359,7 +360,9 @@ namespace http {
 			/// configured request-size limit hits a clean streambuf allocation
 			/// failure -- handled in read_more() -- instead of growing this
 			/// without bound.
-			boost::asio::streambuf _buf;
+			/// Optional only so it can be rebuilt: a streambuf never gives memory
+			/// back, so after a large request it is replaced by a fresh one.
+			std::optional<boost::asio::streambuf> _buf;
 
 			/// How many bytes at the front of _buf's current unconsumed region
 			/// have already been fed to request_parser_. Lets handle_read resume
