@@ -747,34 +747,46 @@ namespace http {
 
 		bool cWebem::ExtractPostData(request &req, const char *pContent_Type)
 		{
+			return ExtractPostData(req, pContent_Type, req.content);
+		}
+
+		bool cWebem::ExtractPostData(request &req, const char *pContent_Type, const std::string &body)
+		{
 			if (strstr(pContent_Type, "multipart/form-data") != nullptr)
 			{
 				// Reject excessively large uploads (100 MB max)
 				constexpr size_t MAX_UPLOAD_SIZE = 100 * 1024 * 1024;
-				if (req.content.size() > MAX_UPLOAD_SIZE)
+				if (body.size() > MAX_UPLOAD_SIZE)
 				{
-					if (m_logger) m_logger->Log(LogLevel::Error, "WebServer: Upload too large (%zu bytes, max %zu bytes)", req.content.size(), MAX_UPLOAD_SIZE);
+					if (m_logger) m_logger->Log(LogLevel::Error, "WebServer: Upload too large (%zu bytes, max %zu bytes)", body.size(), MAX_UPLOAD_SIZE);
 					return false;
 				}
-				std::string szContent = req.content;
-				size_t pos;
-				std::string szVariable, szContentType, szValue;
-
+				// Walk the body by position: it can be large, so only the parts
+				// that are needed are copied out of it.
 				//first line is our boundary
-				pos = szContent.find("\r\n");
+				size_t pos = body.find("\r\n");
 				if (pos == std::string::npos)
 					return false;
-				std::string szBoundary = szContent.substr(0, pos);
-				szContent = szContent.substr(pos + 2);
+				const std::string szBoundary = body.substr(0, pos);
+				size_t offset = pos + 2;
 
-				while (!szContent.empty())
+				// Read the line at offset and step over it
+				auto next_line = [&body, &offset](std::string &line) {
+					size_t eol = body.find("\r\n", offset);
+					if (eol == std::string::npos)
+						return false;
+					line.assign(body, offset, eol - offset);
+					offset = eol + 2;
+					return true;
+				};
+
+				std::string szVariable, szContentType, szLine;
+
+				while (offset < body.size())
 				{
 					//Next line will contain our variable name
-					pos = szContent.find("\r\n");
-					if (pos == std::string::npos)
+					if (!next_line(szVariable))
 						return false;
-					szVariable = szContent.substr(0, pos);
-					szContent = szContent.substr(pos + 2);
 					if (szVariable.find("Content-Disposition") != 0)
 						return false;
 					pos = szVariable.find("name=\"");
@@ -786,11 +798,8 @@ namespace http {
 						return false;
 					szVariable = szVariable.substr(0, pos);
 					//Next line could be empty, or a Content-Type, if its empty, it is just a string
-					pos = szContent.find("\r\n");
-					if (pos == std::string::npos)
+					if (!next_line(szContentType))
 						return false;
-					szContentType = szContent.substr(0, pos);
-					szContent = szContent.substr(pos + 2);
 					if (
 						(szContentType.find("application/octet-stream") != std::string::npos) ||
 						(szContentType.find("application/json") != std::string::npos) ||
@@ -802,10 +811,8 @@ namespace http {
 						)
 					{
 						//Its a file/stream, next line should be empty
-						pos = szContent.find("\r\n");
-						if (pos == std::string::npos)
+						if (!next_line(szLine))
 							return false;
-						szContent = szContent.substr(pos + 2);
 					}
 					else
 					{
@@ -813,28 +820,26 @@ namespace http {
 						if (!szContentType.empty())
 							return false;//dont know this one
 					}
-					pos = szContent.find(szBoundary);
-					if (pos == std::string::npos)
+					//the value ends with a CRLF in front of the next boundary
+					pos = body.find(szBoundary, offset);
+					if ((pos == std::string::npos) || (pos < offset + 2))
 						return false;
-					szValue = szContent.substr(0, pos - 2);
-					req.parameters.insert(std::pair< std::string, std::string >(szVariable, szValue));
+					req.parameters.emplace(szVariable, body.substr(offset, pos - 2 - offset));
 
-					szContent = szContent.substr(pos + szBoundary.size());
-					pos = szContent.find("\r\n");
-					if (pos == std::string::npos)
+					offset = pos + szBoundary.size();
+					if (!next_line(szLine))
 						return false;
-					szContent = szContent.substr(pos + 2);
 				}
 			}
 			else if (strstr(pContent_Type, "application/x-www-form-urlencoded") != nullptr)
 			{
-				ParseUrlEncodedParameters(req.content, req.parameters);
+				ParseUrlEncodedParameters(body, req.parameters);
 			}
 			else if ((strstr(pContent_Type, "text/plain") != nullptr) || (strstr(pContent_Type, "application/json") != nullptr) ||
 				(strstr(pContent_Type, "application/xml") != nullptr))
 			{
 				//Raw data
-				req.parameters.insert(std::pair< std::string, std::string >("data", req.content));
+				req.parameters.insert(std::pair< std::string, std::string >("data", body));
 			}
 			else
 			{
@@ -864,6 +869,11 @@ namespace http {
 		*/
 		bool cWebem::CheckForAction(WebEmSession & session, request& req)
 		{
+			return CheckForAction(session, req, req.content);
+		}
+
+		bool cWebem::CheckForAction(WebEmSession & session, request& req, const std::string &body)
+		{
 			// look for cWebem form action request
 			if (!IsAction(req))
 				return false;
@@ -888,7 +898,7 @@ namespace http {
 			{
 				req.parameters.clear();
 
-				bool bExtracted = ExtractPostData(req, pContent_Type);
+				bool bExtracted = ExtractPostData(req, pContent_Type, body);
 
 				// parameters have been extracted, so now execute
 				// we should have at least one value
@@ -3481,7 +3491,13 @@ namespace http {
 			// 100 MB upload. It is appended after step 11, and a request that
 			// was admitted on the whitelist alone is then re-checked against the
 			// completed set before it is dispatched.
-			request requestCopy = req;
+			// A form upload posted to an action can be large and is only read
+			// while its parameters are extracted, so it is not duplicated: the
+			// action handler finds it in the parameters and requestCopy.content
+			// stays empty. Pages and files keep the body.
+			const char *pUploadType = request::get_req_header(&req, "Content-Type");
+			const bool bKeepBodyInOriginal = isAction && !isPage && (pUploadType != nullptr) && (strstr(pUploadType, "multipart/form-data") != nullptr);
+			request requestCopy = bKeepBodyInOriginal ? req.copy_without_content() : req;
 			if (isPage)
 				myWebem->ParseRequestParameters(requestCopy, /*bIncludeBody=*/false);
 
@@ -3609,7 +3625,7 @@ namespace http {
 					rep = reply::stock_reply(reply::forbidden);
 					return;
 				}
-				bHandledAction = myWebem->CheckForAction(session, requestCopy);
+				bHandledAction = myWebem->CheckForAction(session, requestCopy, bKeepBodyInOriginal ? req.content : requestCopy.content);
 				if (bHandledAction && !requestCopy.uri.empty())
 				{
 					if ((requestCopy.method == "POST") && (requestCopy.uri[0] != '/'))

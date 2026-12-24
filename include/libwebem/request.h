@@ -40,6 +40,25 @@ public:
 	/// store map between pages and application functions (wide char)
 	std::multimap<std::string, std::string> parameters;
 
+	/// Copy of this request with an empty body. Keep in step with the members above.
+	request copy_without_content() const
+	{
+		request r;
+		r.host_remote_address = host_remote_address;
+		r.host_local_address = host_local_address;
+		r.host_remote_port = host_remote_port;
+		r.host_local_port = host_local_port;
+		r.method = method;
+		r.uri = uri;
+		r.http_version_major = http_version_major;
+		r.http_version_minor = http_version_minor;
+		r.headers = headers;
+		r.content_length = content_length;
+		r.keep_alive = keep_alive;
+		r.parameters = parameters;
+		return r;
+	}
+
 
 	static int mg_strcasecmp(const char *s1, const char *s2)
 	{

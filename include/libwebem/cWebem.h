@@ -185,6 +185,8 @@ namespace http
 			void DebugRegistrations();
 
 			bool ExtractPostData(request &req, const char *pContent_Type);
+			/// Same, reading the body from \a body instead of req.content
+			bool ExtractPostData(request &req, const char *pContent_Type, const std::string &body);
 
 			/// Tokenise a "name=value&name=value" list (a GET query string or an
 			/// x-www-form-urlencoded body) into parameters. Values are url-decoded
@@ -207,6 +209,8 @@ namespace http
 
 			bool IsAction(const request &req);
 			bool CheckForAction(WebEmSession &session, request &req);
+			/// Same, reading the POST body from \a body instead of req.content
+			bool CheckForAction(WebEmSession &session, request &req, const std::string &body);
 
 			bool IsPageOverride(const request &req, reply &rep);
 			/// Parse the request parameters (ParseRequestParameters) and dispatch
