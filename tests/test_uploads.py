@@ -303,7 +303,10 @@ def main():
     os.mkdir(spill)
     for name in ("webem-upload-left-behind", "keep-me"):
         open(os.path.join(spill, name), "wb").close()
-    proc = subprocess.Popen([sys.argv[1], str(port), spill], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    # glibc otherwise keeps a freed large block in its own pool, and the process
+    # looks as large as before although the buffer has been released
+    env = dict(os.environ, MALLOC_MMAP_THRESHOLD_="131072")
+    proc = subprocess.Popen([sys.argv[1], str(port), spill], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     try:
         if not proc.stdout.readline().startswith(b"READY"):
             print("server did not start")
