@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <map>
+#include <set>
 
 namespace http
 {
@@ -121,9 +122,14 @@ namespace http
 
 			/// Handle a request and produce a reply.
 			void handle_request(const request &req, reply &rep) override;
+			bool accept_body_file(const request &req) override;
 			bool CheckUserAuthorization(std::string &user, const request &req);
 
 				private:
+			/// Work out who is calling, looking through a trusted proxy. False
+			/// when the proxy headers are unacceptable and the request must be
+			/// refused. originHost is set when it replaces the peer address.
+			bool identify_client(const request &req, WebEmSession &session, std::string &originHost, bool &bTrustedNetworkAllowed);
 			char *strftime_t(const char *format, time_t rawtime);
 			bool CompressWebOutput(const request &req, reply &rep);
 			/// Websocket methods
@@ -206,6 +212,11 @@ namespace http
 			/// POST without a Content-Type; returns false when the body could not
 			/// be parsed, including an unrecognised Content-Type.
 			bool ParseRequestBody(request &req);
+
+			/// Let the uploads of this form action be larger than
+			/// max_request_body_size: above body_spill_threshold they are written
+			/// to body_spill_directory. The action must use request::save_upload().
+			void AllowFileUpload(const char *idname);
 
 			bool IsAction(const request &req);
 			bool CheckForAction(WebEmSession &session, request &req);
@@ -489,6 +500,8 @@ namespace http
 			// std::map<std::string, webem_include_function> myIncludes;
 			/// store map between action codes and application functions
 			std::map<std::string, webem_action_function> myActions;
+			/// Actions named with AllowFileUpload()
+			std::set<std::string> myFileUploads;
 			/// store name walue pairs for form submit action
 			std::map<std::string, webem_page_function> myPages;
 			/// store map of custom OPTIONS handlers (for endpoints needing non-default CORS headers)

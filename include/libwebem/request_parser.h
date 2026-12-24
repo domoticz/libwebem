@@ -62,7 +62,9 @@ public:
     /// (max_body_bytes_in_flight) had no room for it right now. Transient and
     /// not the client's fault, so it is the one size breach that is retryable.
     /// -> 503.
-    body_budget_exhausted
+    body_budget_exhausted,
+    /// A body meant for disk could not be written there. -> 503.
+    body_storage_failed
   };
 
   /// Valid to call once consume()/parse() has returned false; meaningless otherwise.
@@ -122,6 +124,18 @@ public:
   /// performed, which is what every direct/unit-test use of this class
   /// (constructing a request_parser without going through connection) gets.
   void set_body_admission_check(std::function<bool(long content_length)> check) { body_admission_check_ = std::move(check); }
+
+  /// Offer bodies larger than \a threshold, up to \a max_size, to be written to
+  /// disk. \a open is asked once the header block is complete; it returns false
+  /// to keep the body in memory (the ordinary limits then apply). When it
+  /// returns true it has set request::body_file, or left it empty because the
+  /// file could not be created, which rejects the request.
+  void set_body_file_hook(size_t threshold, size_t max_size, std::function<bool(request &)> open)
+  {
+    body_file_threshold_ = threshold;
+    body_file_max_size_ = max_size;
+    body_file_hook_ = std::move(open);
+  }
 
   /// Bytes of the current request's header block processed so far (see
   /// bytes_consumed_ below). Exposed read-only for diagnostics and for tests
@@ -242,6 +256,11 @@ private:
 
   /// See set_body_admission_check() above. Unset by default.
   std::function<bool(long content_length)> body_admission_check_;
+
+  /// See set_body_file_hook() above. Unset by default.
+  std::function<bool(request &)> body_file_hook_;
+  size_t body_file_threshold_{ 0 };
+  size_t body_file_max_size_{ 0 };
 };
 
 } // namespace server

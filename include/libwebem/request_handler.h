@@ -54,6 +54,10 @@ public:
   virtual void handle_request(const request& req, reply& rep);
   virtual void handle_request(const request & req, reply & rep, modify_info & mInfo);
 
+  /// Asked when the headers of a large POST are in: may its body be written to
+  /// disk? Must only agree for a caller who is allowed to make the request.
+  virtual bool accept_body_file(const request &/*req*/) { return false; }
+
   /// Perform URL-decoding on a string. Returns false if the encoding was
   /// invalid.
   static bool url_decode(const std::string& in, std::string& out);

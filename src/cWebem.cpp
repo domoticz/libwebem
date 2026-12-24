@@ -4,6 +4,7 @@
 //
 #include "webem_stdafx.h"
 #include <algorithm>
+#include <type_traits>
 #include <libwebem/cWebem.h>
 #include <libwebem/reply.h>
 #include <libwebem/request.h>
@@ -202,6 +203,8 @@ namespace http {
 			, m_io_context()
 			, m_session_clean_timer(m_io_context, std::chrono::minutes(1))
 		{
+			if (!settings.body_spill_directory.empty())
+				upload_file::remove_stale(settings.body_spill_directory);
 			// associate handler to timer and schedule the first iteration
 			m_session_clean_timer.async_wait([this](auto &&) { CleanSessions(); });
 			m_io_context_thread = std::make_shared<std::thread>([this, p = &m_io_context] {
@@ -734,6 +737,109 @@ namespace http {
 			return true;
 		}
 
+		namespace {
+			/// Longest boundary line, RFC 2046 allows 70 characters plus the dashes
+			constexpr size_t kMaxBoundaryLine = 256;
+			/// Longest header line of a multipart part
+			constexpr size_t kMaxPartHeader = 64 * 1024;
+			/// Largest text field of an upload that was streamed to disk
+			constexpr size_t kMaxFieldInFile = 1024 * 1024;
+
+			/// Add the parts of a multipart/form-data body to the request. Body is
+			/// either the body held in memory or the file it was streamed to.
+			template <class Body>
+			bool ParseMultipart(const Body &body, request &req)
+			{
+		// Walk the body by position: it can be large, so only the parts
+		// that are needed are copied out of it.
+		//first line is our boundary
+		size_t pos = body.find("\r\n");
+		if ((pos == std::string::npos) || (pos > kMaxBoundaryLine))
+			return false;
+		const std::string szBoundary = body.substr(0, pos);
+		size_t offset = pos + 2;
+
+		// Read the line at offset and step over it
+		auto next_line = [&body, &offset](std::string &line) {
+			size_t eol = body.find("\r\n", offset);
+			if (eol == std::string::npos)
+				return false;
+			if (eol - offset > kMaxPartHeader)
+				return false;
+			line = body.substr(offset, eol - offset);
+			offset = eol + 2;
+			return true;
+		};
+
+		std::string szVariable, szContentType, szLine;
+
+		while (offset < body.size())
+		{
+			//Next line will contain our variable name
+			if (!next_line(szVariable))
+				return false;
+			if (szVariable.find("Content-Disposition") != 0)
+				return false;
+			pos = szVariable.find("name=\"");
+			if (pos == std::string::npos)
+				return false;
+			szVariable = szVariable.substr(pos + 6);
+			pos = szVariable.find('"');
+			if (pos == std::string::npos)
+				return false;
+			szVariable = szVariable.substr(0, pos);
+			//Next line could be empty, or a Content-Type, if its empty, it is just a string
+			if (!next_line(szContentType))
+				return false;
+			if (
+				(szContentType.find("application/octet-stream") != std::string::npos) ||
+				(szContentType.find("application/json") != std::string::npos) ||
+				(szContentType.find("application/x-zip") != std::string::npos) ||
+				(szContentType.find("application/zip") != std::string::npos) ||
+				(szContentType.find("Content-Type: text/xml") != std::string::npos) ||
+				(szContentType.find("Content-Type: text/x-hex") != std::string::npos) ||
+				(szContentType.find("Content-Type: image/") != std::string::npos)
+				)
+			{
+				//Its a file/stream, next line should be empty
+				if (!next_line(szLine))
+					return false;
+			}
+			else
+			{
+				//next line should be empty
+				if (!szContentType.empty())
+					return false;//dont know this one
+			}
+			//the value ends with a CRLF in front of the next boundary
+			pos = body.find(szBoundary, offset);
+			if ((pos == std::string::npos) || (pos < offset + 2))
+				return false;
+			const size_t length = pos - 2 - offset;
+			if constexpr (std::is_same_v<Body, upload_file>)
+			{
+				// A file stays on disk, only the text fields are read
+				if (!szContentType.empty())
+				{
+					req.uploads.emplace(szVariable, upload_range{ offset, length });
+					req.parameters.emplace(szVariable, std::string());
+				}
+				else if (length > kMaxFieldInFile)
+					return false;
+				else
+					req.parameters.emplace(szVariable, body.substr(offset, length));
+			}
+			else
+				req.parameters.emplace(szVariable, body.substr(offset, length));
+
+			offset = pos + szBoundary.size();
+			if (!next_line(szLine))
+				return false;
+		}
+				return true;
+			}
+		} // namespace
+
 		bool cWebem::ParseRequestBody(request &req)
 		{
 			if (req.method != "POST")
@@ -754,6 +860,9 @@ namespace http {
 		{
 			if (strstr(pContent_Type, "multipart/form-data") != nullptr)
 			{
+				if (req.body_file)
+					return ParseMultipart(*req.body_file, req);
+
 				// Reject excessively large uploads (100 MB max)
 				constexpr size_t MAX_UPLOAD_SIZE = 100 * 1024 * 1024;
 				if (body.size() > MAX_UPLOAD_SIZE)
@@ -761,75 +870,7 @@ namespace http {
 					if (m_logger) m_logger->Log(LogLevel::Error, "WebServer: Upload too large (%zu bytes, max %zu bytes)", body.size(), MAX_UPLOAD_SIZE);
 					return false;
 				}
-				// Walk the body by position: it can be large, so only the parts
-				// that are needed are copied out of it.
-				//first line is our boundary
-				size_t pos = body.find("\r\n");
-				if (pos == std::string::npos)
-					return false;
-				const std::string szBoundary = body.substr(0, pos);
-				size_t offset = pos + 2;
-
-				// Read the line at offset and step over it
-				auto next_line = [&body, &offset](std::string &line) {
-					size_t eol = body.find("\r\n", offset);
-					if (eol == std::string::npos)
-						return false;
-					line.assign(body, offset, eol - offset);
-					offset = eol + 2;
-					return true;
-				};
-
-				std::string szVariable, szContentType, szLine;
-
-				while (offset < body.size())
-				{
-					//Next line will contain our variable name
-					if (!next_line(szVariable))
-						return false;
-					if (szVariable.find("Content-Disposition") != 0)
-						return false;
-					pos = szVariable.find("name=\"");
-					if (pos == std::string::npos)
-						return false;
-					szVariable = szVariable.substr(pos + 6);
-					pos = szVariable.find('"');
-					if (pos == std::string::npos)
-						return false;
-					szVariable = szVariable.substr(0, pos);
-					//Next line could be empty, or a Content-Type, if its empty, it is just a string
-					if (!next_line(szContentType))
-						return false;
-					if (
-						(szContentType.find("application/octet-stream") != std::string::npos) ||
-						(szContentType.find("application/json") != std::string::npos) ||
-						(szContentType.find("application/x-zip") != std::string::npos) ||
-						(szContentType.find("application/zip") != std::string::npos) ||
-						(szContentType.find("Content-Type: text/xml") != std::string::npos) ||
-						(szContentType.find("Content-Type: text/x-hex") != std::string::npos) ||
-						(szContentType.find("Content-Type: image/") != std::string::npos)
-						)
-					{
-						//Its a file/stream, next line should be empty
-						if (!next_line(szLine))
-							return false;
-					}
-					else
-					{
-						//next line should be empty
-						if (!szContentType.empty())
-							return false;//dont know this one
-					}
-					//the value ends with a CRLF in front of the next boundary
-					pos = body.find(szBoundary, offset);
-					if ((pos == std::string::npos) || (pos < offset + 2))
-						return false;
-					req.parameters.emplace(szVariable, body.substr(offset, pos - 2 - offset));
-
-					offset = pos + szBoundary.size();
-					if (!next_line(szLine))
-						return false;
-				}
+				return ParseMultipart(body, req);
 			}
 			else if (strstr(pContent_Type, "application/x-www-form-urlencoded") != nullptr)
 			{
@@ -848,6 +889,12 @@ namespace http {
 				return false;
 			}
 			return true;
+		}
+
+		void cWebem::AllowFileUpload(const char *idname)
+		{
+			std::lock_guard<std::mutex> lock(m_configMutex);
+			myFileUploads.insert(idname);
 		}
 
 		bool cWebem::IsAction(const request& req)
@@ -897,6 +944,7 @@ namespace http {
 			if (pContent_Type)
 			{
 				req.parameters.clear();
+				req.uploads.clear();
 
 				bool bExtracted = ExtractPostData(req, pContent_Type, body);
 
@@ -3082,6 +3130,70 @@ namespace http {
 			return false;
 		}
 
+		bool cWebemRequestHandler::identify_client(const request &req, WebEmSession &session, std::string &originHost, bool &bTrustedNetworkAllowed)
+		{
+			std::string realHost;
+			bool bHaveProxyHeaders = false;
+			originHost.clear();
+			bTrustedNetworkAllowed = true;
+			if(!myWebem->findRealHostBehindProxies(req, realHost, bHaveProxyHeaders))
+			{
+				if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s]: Unable to determine origin due to improper proxy header(s) (values) being used (Possible spoofing attempt!?), dropping client request (remote address: %s)", myWebem->GetPort().c_str(), session.remote_host.c_str());
+				return false;
+			}
+			else if (realHost.empty() && bHaveProxyHeaders)
+			{
+				// Proxy headers were present but nothing usable survived filtering. Do not
+				// let the request keep the trust that the connecting peer's own address
+				// would confer: behind a proxy on a trusted address (commonly 127.0.0.1)
+				// that would hand administrative rights to whoever sent the bad header.
+				bTrustedNetworkAllowed = false;
+			}
+			else if (!realHost.empty())
+			{
+				if (AreWeInTrustedNetwork(session.remote_host))
+				{	// 3b) We only use Proxy header information if the connection comes from a Trusted network
+					session.remote_host = realHost;		// replace the host of the connection with the originating host behind the proxies
+					originHost = realHost;
+				}
+			}
+			return true;
+		}
+
+		bool cWebemRequestHandler::accept_body_file(const request &req)
+		{
+			const char *pContent_Type = request::get_req_header(&req, "Content-Type");
+			if ((req.method != "POST") || (pContent_Type == nullptr) || (strstr(pContent_Type, "multipart/form-data") == nullptr))
+				return false;
+
+			reply rep;
+			if (!myWebem->IsAction(req) || myWebem->IsPageOverride(req, rep) || !myWebem->CheckVHost(req))
+				return false;
+			const std::string uri = myWebem->ExtractRequestPath(req.uri);
+			const std::string code = uri.substr(1, uri.find(".webem") - 1);
+			{
+				std::lock_guard<std::mutex> lock(myWebem->m_configMutex);
+				if (myWebem->myFileUploads.find(code) == myWebem->myFileUploads.end())
+					return false;
+			}
+
+			// The same judgement handle_request makes before it runs an action,
+			// taken here before anything of the body is written
+			WebEmSession session;
+			session.remote_host = req.host_remote_address;
+			session.remote_port = req.host_remote_port;
+			session.local_host = req.host_local_address;
+			session.local_port = req.host_local_port;
+			std::string originHost;
+			bool bTrustedNetworkAllowed = true;
+			if (!identify_client(req, session, originHost, bTrustedNetworkAllowed))
+				return false;
+			bool bAuthErr = false;
+			if (!CheckAuthentication(session, req, bAuthErr, bTrustedNetworkAllowed) || bAuthErr || (session.rights != URIGHTS_ADMIN))
+				return false;
+			return session.cookieauthenticated || !myWebem->m_settings.reject_cross_site_without_cookie || !IsCrossSiteRequest(myWebem, req);
+		}
+
 		bool cWebemRequestHandler::CheckAuthentication(WebEmSession &session, const request &req, bool &authErr,
 							      bool bTrustedNetworkAllowed)
 		{
@@ -3392,32 +3504,15 @@ namespace http {
 
 			// 3a) Let's examine possible proxies, etc.
 			std::string realHost;
-			bool bUseRealHost = false;
-			bool bHaveProxyHeaders = false;
 			bool bTrustedNetworkAllowed = true;
-			if(!myWebem->findRealHostBehindProxies(req, realHost, bHaveProxyHeaders))
+			if (!identify_client(req, session, realHost, bTrustedNetworkAllowed))
 			{
-				if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s]: Unable to determine origin due to improper proxy header(s) (values) being used (Possible spoofing attempt!?), dropping client request (remote address: %s)", myWebem->GetPort().c_str(), session.remote_host.c_str());
 				rep = reply::stock_reply(reply::forbidden);
 				return;
 			}
-			else if (realHost.empty() && bHaveProxyHeaders)
-			{
-				// Proxy headers were present but nothing usable survived filtering. Do not
-				// let the request keep the trust that the connecting peer's own address
-				// would confer: behind a proxy on a trusted address (commonly 127.0.0.1)
-				// that would hand administrative rights to whoever sent the bad header.
-				bTrustedNetworkAllowed = false;
-			}
-			else if (!realHost.empty())
-			{
-				if (AreWeInTrustedNetwork(session.remote_host))
-				{	// 3b) We only use Proxy header information if the connection comes from a Trusted network
-					session.remote_host = realHost;		// replace the host of the connection with the originating host behind the proxies
-					rep.originHost = realHost;
-					bUseRealHost = true;
-				}
-			}
+			const bool bUseRealHost = !realHost.empty();
+			if (bUseRealHost)
+				rep.originHost = realHost;
 
 			// 3c) Check if the remote client is known and update the last seen time.
 			// TrackRemoteClient owns the locking: this cache used to be a process-wide

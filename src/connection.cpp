@@ -153,6 +153,7 @@ namespace http {
 				return true;
 			});
 			websocket_parser.SetLimits(settings.ws_max_frame_size, settings.ws_max_message_size);
+			setup_body_files(settings);
 			// Close frames go through WS_Close so the frame is written and the closing
 			// state entered in one strand task. Like the writers above, these capture
 			// `this` and are only invoked from handle_read on a live connection.
@@ -228,6 +229,7 @@ namespace http {
 				return true;
 			});
 			websocket_parser.SetLimits(settings.ws_max_frame_size, settings.ws_max_message_size);
+			setup_body_files(settings);
 			// Close frames go through WS_Close so the frame is written and the closing
 			// state entered in one strand task. Like the writers above, these capture
 			// `this` and are only invoked from handle_read on a live connection.
@@ -414,6 +416,10 @@ namespace http {
 				connection_manager_.release_body_bytes(body_bytes_reserved_);
 				body_bytes_reserved_ = 0;
 			}
+
+			// Remove a half received upload now, not when the connection object
+			// happens to be destroyed
+			request_.body_file.reset();
 
 			// Initiate graceful connection closure.
 			boost::system::error_code ignored_ec;
@@ -1279,16 +1285,7 @@ namespace http {
 							keepalive_ = false;
 							request_.keep_alive = false;
 						}
-						request_.host_remote_address = host_remote_endpoint_address_;
-						request_.host_local_address = host_local_endpoint_address_;
-						if (request_.host_remote_address.substr(0, 7) == "::ffff:") {
-							request_.host_remote_address = request_.host_remote_address.substr(7);
-						}
-						if (request_.host_local_address.substr(0, 7) == "::ffff:") {
-							request_.host_local_address = request_.host_local_address.substr(7);
-						}
-						request_.host_remote_port = host_remote_endpoint_port_;
-						request_.host_local_port = host_local_endpoint_port_;
+						set_request_addresses(request_);
 						host_last_request_uri_ = request_.uri;
 						// Last line of defence: request_handler_ has its own guards (e.g. the
 						// try/catch around the JWT branch in parse_auth_header), but this
@@ -1606,6 +1603,7 @@ namespace http {
 							reject_status = reply::payload_too_large;
 							break;
 						case request_parser::reject_reason::body_budget_exhausted:
+					case request_parser::reject_reason::body_storage_failed:
 							reject_status = reply::service_unavailable;
 							break;
 						case request_parser::reject_reason::bad_request:
@@ -1655,6 +1653,14 @@ namespace http {
 						// above rather than reset to 0 here: that is exactly what lets
 						// the next handle_read callback resume parsing where this one
 						// left off instead of restarting from byte 0 of _buf.
+						if (request_.body_file)
+						{
+							// What has been parsed is on disk now. Receiving it is
+							// progress, however long the whole upload takes.
+							_buf->consume(buf_parsed_offset_);
+							buf_parsed_offset_ = 0;
+							reset_abandoned_timeout();
+						}
 						read_more();
 					}
 					break;
@@ -1984,6 +1990,43 @@ namespace http {
 		}
 
 		/// reschedule abandoned timeout timer
+		void connection::set_request_addresses(request &req) const {
+			req.host_remote_address = host_remote_endpoint_address_;
+			req.host_local_address = host_local_endpoint_address_;
+			if (req.host_remote_address.substr(0, 7) == "::ffff:")
+				req.host_remote_address = req.host_remote_address.substr(7);
+			if (req.host_local_address.substr(0, 7) == "::ffff:")
+				req.host_local_address = req.host_local_address.substr(7);
+			req.host_remote_port = host_remote_endpoint_port_;
+			req.host_local_port = host_local_endpoint_port_;
+		}
+
+		void connection::setup_body_files(const server_settings &settings) {
+			if (settings.body_spill_directory.empty())
+				return;
+			request_parser_.set_body_file_hook(settings.body_spill_threshold, settings.max_spill_body_size,
+				[this, directory = settings.body_spill_directory](request &req) {
+					set_request_addresses(req);
+					try
+					{
+						if (!request_handler_.accept_body_file(req))
+							return false;
+						req.body_file = upload_file::create(directory, static_cast<size_t>(req.content_length));
+					}
+					catch (const std::exception &e)
+					{
+						if (m_logger) m_logger->Log(LogLevel::Error, "%s -> upload: %s", host_remote_endpoint_address_.c_str(), e.what());
+						return false;
+					}
+					if (req.body_file)
+						extend_initial_request_timeout_for_body(static_cast<size_t>(req.content_length));
+					else if (m_logger)
+						m_logger->Log(LogLevel::Error, "%s -> upload of %d bytes refused: cannot write it to '%s' (disk full?)",
+							host_remote_endpoint_address_.c_str(), req.content_length, directory.c_str());
+					return true;
+				});
+		}
+
 		void connection::reset_abandoned_timeout() {
 			cancel_abandoned_timeout();
 			set_abandoned_timeout();

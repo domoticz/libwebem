@@ -200,6 +200,11 @@ namespace http {
 			/// Reschedule abandoned timeout timer
 			void reset_abandoned_timeout();
 
+			/// Let large bodies the request handler accepts go to disk.
+			void setup_body_files(const server_settings &settings);
+			/// Fill in the addresses of both ends of the connection.
+			void set_request_addresses(request &req) const;
+
 			/// Start/cancel the TLS handshake timeout. Without it a client that opens a
 			/// TCP connection to the HTTPS port and then says nothing holds a socket,
 			/// an ssl_socket and three timers for the full abandoned timeout (20 min).

@@ -198,6 +198,7 @@
     <ClCompile Include="src\request_handler.cpp" />
     <ClCompile Include="src\request_parser.cpp" />
     <ClCompile Include="src\server.cpp" />
+    <ClCompile Include="src\upload_file.cpp" />
     <ClCompile Include="src\url_encode.cpp" />
     <ClCompile Include="src\webem_utils.cpp" />
     <ClCompile Include="src\Websockets.cpp" />
@@ -221,6 +222,7 @@
     <ClInclude Include="include\libwebem\request_handler.h" />
     <ClInclude Include="include\libwebem\request_parser.h" />
     <ClInclude Include="include\libwebem\server.h" />
+    <ClInclude Include="include\libwebem\upload_file.h" />
     <ClInclude Include="include\libwebem\server_settings.h" />
     <ClInclude Include="include\libwebem\session_store.h" />
     <ClInclude Include="src\sha1.h" />

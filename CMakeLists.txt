@@ -66,6 +66,7 @@ set(WEBEM_SOURCES
     src/request_handler.cpp
     src/request_parser.cpp
     src/server.cpp
+    src/upload_file.cpp
     src/Websockets.cpp
     src/webem_utils.cpp
 )
@@ -86,6 +87,7 @@ set(WEBEM_PUBLIC_HEADERS
     include/libwebem/request_handler.h
     include/libwebem/request_parser.h
     include/libwebem/server.h
+    include/libwebem/upload_file.h
     include/libwebem/server_settings.h
     include/libwebem/session_store.h
     include/libwebem/webem_utils.h

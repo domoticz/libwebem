@@ -53,6 +53,9 @@
     <ClCompile Include="src\server.cpp">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
+    <ClCompile Include="src\upload_file.cpp">
+      <Filter>Source Files\Core</Filter>
+    </ClCompile>
     <ClCompile Include="src\connection.cpp">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
@@ -95,6 +98,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\libwebem\server.h">
+      <Filter>Header Files\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="include\libwebem\upload_file.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
     <ClInclude Include="include\libwebem\connection.h">

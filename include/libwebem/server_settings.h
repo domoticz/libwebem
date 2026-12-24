@@ -445,6 +445,19 @@ public:
 	/// max_connections * kMaxContentLength, i.e. pre-fix behaviour).
 	size_t max_body_bytes_in_flight{ 128u * 1024 * 1024 };
 
+	/// Directory for request bodies that are streamed to disk instead of being
+	/// held in memory. Empty (the default) keeps every body in memory. Only the
+	/// form actions named with cWebem::AllowFileUpload use it, and only for an
+	/// authenticated administrator, so nobody else can write to the disk.
+	std::string body_spill_directory;
+
+	/// Bodies larger than this are streamed to disk.
+	size_t body_spill_threshold{ 256u * 1024 };
+
+	/// Largest body that may be streamed to disk. It replaces
+	/// max_request_body_size for those uploads and may not exceed 2 GB - 1.
+	size_t max_spill_body_size{ 1024u * 1024 * 1024 };
+
 	/// Floor, in bytes per second, at which a request body is considered to be
 	/// making real progress. 0 disables the check.
 	///

@@ -380,7 +380,12 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
 					  reject_reason_ = reject_reason::bad_request;
 					  return false; // Request rejected - not a valid non-negative integer
 				  }
-				  if (cl_parsed > kMaxContentLength)
+				  // Whether the body may go to disk is only known once all headers are
+				  // in, so until then allow for the larger of the two limits
+				  const long file_limit = body_file_hook_
+				  	? static_cast<long>((std::min)(body_file_max_size_, static_cast<size_t>(std::numeric_limits<int>::max())))
+				  	: 0;
+				  if (cl_parsed > (std::max)(kMaxContentLength, file_limit))
 				  {
 					  reject_reason_ = reject_reason::body_too_large;
 					  return false; // Request rejected - body too large
@@ -391,7 +396,7 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
 				  // could ever buffer; this is what a deployment actually wants to run
 				  // with day to day, generous enough for a legitimate upload but far
 				  // below that worst case.
-				  if (max_request_body_size_ && cl_parsed > static_cast<long>(max_request_body_size_))
+				  if (max_request_body_size_ && cl_parsed > (std::max)(static_cast<long>(max_request_body_size_), file_limit))
 				  {
 					  reject_reason_ = reject_reason::body_too_large;
 					  return false; // Request rejected - body too large for the configured per-request cap
@@ -456,6 +461,24 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
 		  // of "other connections" itself, so the actual admission decision -- and
 		  // reserving the bytes on success -- lives in whatever callback the
 		  // caller installed (connection.cpp wires this to connection_manager).
+		  const size_t length = static_cast<size_t>(req.content_length);
+		  if (body_file_hook_ && (length > body_file_threshold_) && (length <= body_file_max_size_) && body_file_hook_(req))
+		  {
+		  	if (!req.body_file)
+		  	{
+		  		reject_reason_ = reject_reason::body_storage_failed;
+		  		return false;
+		  	}
+		  	state_ = reading_content;
+		  	return boost::indeterminate;
+		  }
+
+		  // Staying in memory: the ordinary limits, now that the disk is ruled out
+		  if ((req.content_length > kMaxContentLength) || (max_request_body_size_ && (length > max_request_body_size_)))
+		  {
+		  	reject_reason_ = reject_reason::body_too_large;
+		  	return false;
+		  }
 		  if (body_admission_check_ && !body_admission_check_(req.content_length))
 		  {
 			  reject_reason_ = reject_reason::body_budget_exhausted;
@@ -470,6 +493,26 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
   case reading_content:
 	   // reset pInput to start value
 	  pInput--;
+	  if (req.body_file)
+	  {
+		// Write through: nothing of this body stays in the receive buffer
+		const size_t left = static_cast<size_t>(req.content_length) - req.body_file->size();
+		const size_t length = (std::min)(left, static_cast<size_t>(end - pInput));
+		if (!req.body_file->write(pInput, length))
+		{
+			reject_reason_ = reject_reason::body_storage_failed;
+			return false;
+		}
+		pInput += length;
+		if (length < left)
+			return boost::indeterminate;
+		if (!req.body_file->finish())
+		{
+			reject_reason_ = reject_reason::body_storage_failed;
+			return false;
+		}
+		return true;
+	  }
 	  // now we check if we have enough input
 	  // end - pInput is a ptrdiff_t and req.content_length is an int already
 	  // validated non-negative above, so the comparison is well-defined; end

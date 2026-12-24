@@ -16,6 +16,7 @@
 #include <map>
 #include <cctype>
 #include "header.h"
+#include "upload_file.h"
 
 namespace http {
 namespace server {
@@ -40,6 +41,16 @@ public:
 	/// store map between pages and application functions (wide char)
 	std::multimap<std::string, std::string> parameters;
 
+	/// Set when the body was streamed to disk (see cWebem::AllowFileUpload).
+	/// content is then empty, file parts are listed in uploads and their value
+	/// in parameters is empty. Use save_upload() to get at a file either way.
+	std::shared_ptr<upload_file> body_file;
+	std::multimap<std::string, upload_range> uploads;
+
+	/// Write the uploaded file \a name to \a destination. False when there is no
+	/// such upload, it is empty or it could not be written.
+	bool save_upload(const char *name, const std::string &destination) const;
+
 	/// Copy of this request with an empty body. Keep in step with the members above.
 	request copy_without_content() const
 	{
@@ -56,6 +67,8 @@ public:
 		r.content_length = content_length;
 		r.keep_alive = keep_alive;
 		r.parameters = parameters;
+		r.body_file = body_file;
+		r.uploads = uploads;
 		return r;
 	}
 
