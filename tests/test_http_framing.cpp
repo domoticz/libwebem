@@ -344,6 +344,25 @@ static void test_configurable_body_size_cap_rejected()
     CHECK(parser.last_reject_reason() == request_parser::reject_reason::body_too_large);
 }
 
+// A length that does not fit in a long is clamped by strtol; with the largest
+// setting for uploads to disk the clamped value would be accepted on Windows.
+static void test_length_out_of_range_rejected()
+{
+    for (const char *length : {"3000000000", "99999999999999999999999"})
+    {
+        std::string raw = std::string("POST /x HTTP/1.1\r\nContent-Length: ") + length + "\r\n\r\n";
+        request_parser parser;
+        parser.set_body_file_hook(1024, 2147483647, [](request &) { return true; });
+        request req;
+        boost::tribool r;
+        const char *pos = raw.data();
+        const char *end = raw.data() + raw.size();
+        boost::tie(r, boost::tuples::ignore) = parser.parse(req, pos, end);
+        CHECK(bool(!r) == true);
+        CHECK(parser.last_reject_reason() == request_parser::reject_reason::body_too_large);
+    }
+}
+
 // A database restore must work on the SHIPPED defaults, with no configuration.
 // A Domoticz database with a few years of history reaches 75 MB, and the whole
 // point of the default chosen in server_settings is that such a restore is not
@@ -872,6 +891,7 @@ int main()
     test_empty_lines_before_request_skipped();
     test_leading_whitespace_before_any_header_rejected();
     test_configurable_body_size_cap_rejected();
+    test_length_out_of_range_rejected();
     test_configurable_body_size_cap_accepts_at_limit();
     test_seventy_five_megabyte_upload_accepted_on_defaults();
     test_body_over_fixed_ceiling_still_rejected();

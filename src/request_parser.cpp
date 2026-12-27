@@ -11,6 +11,7 @@
 #include <libwebem/request_parser.h>
 #include <libwebem/request.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <limits>
 
@@ -363,14 +364,20 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
 				  // Parse strictly: reject non-numeric, negative, or out-of-range values.
 				  // A negative/malformed length previously flowed into
 				  // std::string(pInput, content_length) as a huge size_t -> crash (DoS).
-				  // Digits only: strtol would also take leading blanks and a sign, and
-				  // clamps a value that is out of range to LONG_MAX (too large below).
+				  // Digits only: strtol would also take leading blanks and a sign.
 				  if (ph.value.empty() || (ph.value.find_first_not_of("0123456789") != std::string::npos))
 				  {
 					  reject_reason_ = reject_reason::bad_request;
 					  return false; // Request rejected - not a valid non-negative integer
 				  }
+				  errno = 0;
 				  const long cl_parsed = std::strtol(ph.value.c_str(), nullptr, 10);
+				  if (errno == ERANGE)
+				  {
+					  // Clamped to LONG_MAX, which on Windows can be an accepted length
+					  reject_reason_ = reject_reason::body_too_large;
+					  return false;
+				  }
 				  // req.content_length is an int, so the cap enforced here must stay
 				  // well below INT_MAX or the static_cast below could wrap; the
 				  // static_assert makes that dependency explicit if the cap ever grows.

@@ -3,8 +3,8 @@
 ## 1.35.0: limits for clients that are not signed in, stricter input checks
 
 No source change for most hosts. The ABI changed (`reply`, `server_settings`,
-`connection`, `request_parser` and the vtable of `request_handler`), so the
-version is 1.35.0 and hosts must be rebuilt against the new headers.
+`connection`, `request_parser`, `request`, `cWebem` and the vtable of
+`request_handler`), so the version is 1.35.0 and hosts must be rebuilt against the new headers.
 
 New settings (`server_settings`):
 
@@ -12,7 +12,8 @@ New settings (`server_settings`):
   that declares a larger body must carry valid credentials (session cookie,
   `Authorization` header or a trusted network address); otherwise it gets `401`
   before any of the body is read. The upload of a signed-in user, such as a
-  database restore, is still only bounded by `max_request_body_size`.
+  database restore, is still only bounded by `max_request_body_size` (by
+  `max_spill_body_size` when it is written to disk, see `AllowFileUpload`).
   **Check this** if a page registered with `bypassAuthentication`, or a
   whitelisted URL or command, takes more than 1 MB from a client without
   credentials: raise the value. `login_attempt` hooks are called twice for an
@@ -22,6 +23,12 @@ New settings (`server_settings`):
 
 New calls:
 
+- `cWebem::AllowFileUpload(idname)` with `server_settings::body_spill_directory`:
+  a large multipart upload of an administrator to that action is written to disk
+  while it is received. The action must read it with `request::save_upload()`.
+  Off unless a directory is set. `body_spill_threshold` (default 256 KB) is the
+  size from which it goes to disk; `max_spill_body_size` (default 1 GB, at most
+  2 GB - 1) is the limit for these uploads instead of `max_request_body_size`.
 - `reply::set_download_file(rep, file_path, attachment, content_type,
   delete_after)`. With `delete_after` true the file is deleted when the
   connection is done with it, also after an aborted download. The existing
@@ -38,6 +45,9 @@ New calls:
 
 Behavior changes:
 
+- **A multipart POST to a form action has an empty `req.content`**, whatever its
+  size: the fields and files are in the request parameters only. A host whose
+  action parsed the raw multipart body itself has to read those.
 - **A session cookie with a wrong token** no longer ends the session it names,
   and nothing of that session (id, user, rights) is left on the request. Before,
   a request with only the id of a session could end it, and was handled with its
@@ -49,7 +59,7 @@ Behavior changes:
   reset, and the client saw a connection error instead of the answer. Now only
   the sending side is shut down, and what the client still sends is discarded
   until it closes: at most 5 seconds without data, 30 seconds in total and
-  128 MiB. Such a connection counts for the connection limits until then. These
+  128 MiB (`max_spill_body_size` + 32 MiB when uploads go to disk). Such a connection counts for the connection limits until then. These
   answers now also carry `Connection: close`.
 - **A login with a cookie that is no longer valid** (unknown or expired session,
   wrong token) gets a new session and cookie. Before, no cookie was sent, and the

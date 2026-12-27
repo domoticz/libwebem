@@ -68,7 +68,7 @@ int main(int argc, char **argv)
 {
 	if (argc < 3)
 	{
-		std::fprintf(stderr, "usage: %s <port> <spill-directory>\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <port> <spill-directory> [default-limits]\n", argv[0]);
 		return 2;
 	}
 
@@ -79,6 +79,10 @@ int main(int argc, char **argv)
 
 	settings.body_spill_directory = argv[2];
 	settings.max_spill_body_size = 200u * 1024 * 1024;
+	// Off, so that a caller who is not signed in reaches the check for an administrator,
+	// unless the default is asked for
+	if (argc < 4)
+		settings.max_unauthenticated_body_size = 0;
 	settings.trusted_proxy_header_family = ProxyHeaderFamily::XForwardedFor;
 	const std::string copy = std::string(argv[2]) + ".copy";
 

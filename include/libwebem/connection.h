@@ -334,6 +334,7 @@ namespace http {
 			boost::asio::steady_timer linger_timer_;
 			std::chrono::steady_clock::time_point linger_deadline_;
 			size_t linger_bytes_{ 0 };
+			size_t linger_max_bytes_{ 0 };	///< set by setup_body_files()
 			std::vector<char> linger_chunk_;
 			/// Write the answer to a refused request and end the connection.
 			void WriteThenLinger(const std::string& buf);

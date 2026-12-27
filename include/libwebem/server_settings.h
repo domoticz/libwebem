@@ -430,7 +430,7 @@ public:
 	/// (session cookie, Authorization header or a trusted network address, the
 	/// same check the request itself gets) or it is answered with a 401 and the
 	/// connection is closed. The upload of a signed-in user is only bounded by
-	/// max_request_body_size. For such a request with Basic credentials the
+	/// max_request_body_size, or by max_spill_body_size where it goes to disk. For such a request with Basic credentials the
 	/// login_attempt hooks are called twice, once for this check.
 	///
 	/// A page registered with bypassAuthentication, or a whitelisted command, that

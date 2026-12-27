@@ -42,7 +42,8 @@ namespace http {
 
 			/// How long and how much a client may go on sending after its request
 			/// was refused: without any data, in total, and in bytes (more than the
-			/// largest body that is accepted, so that a file just too large fits).
+			/// largest body that is accepted in memory, so that a file just too large
+			/// fits; setup_body_files() raises it where larger ones go to disk).
 			constexpr int kLingerIdleSeconds = 5;
 			constexpr int kLingerTotalSeconds = 30;
 			constexpr std::size_t kLingerMaxBytes = 128u * 1024 * 1024;
@@ -1983,7 +1984,7 @@ namespace http {
 				if (self->stopped_)
 					return;
 				self->linger_bytes_ += bytes;
-				if (err || (self->linger_bytes_ > kLingerMaxBytes)) {
+				if (err || (self->linger_bytes_ > self->linger_max_bytes_)) {
 					// eof (the client closed), any error, or enough
 					self->connection_manager_.stop(self);
 					return;
@@ -2226,8 +2227,10 @@ namespace http {
 		}
 
 		void connection::setup_body_files(const server_settings &settings) {
+			linger_max_bytes_ = kLingerMaxBytes;
 			if (settings.body_spill_directory.empty())
 				return;
+			linger_max_bytes_ = (std::max)(kLingerMaxBytes, settings.max_spill_body_size + kLingerMaxBytes / 4);
 			request_parser_.set_body_file_hook(settings.body_spill_threshold, settings.max_spill_body_size,
 				[this, directory = settings.body_spill_directory](request &req) {
 					set_request_addresses(req);

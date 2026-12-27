@@ -275,6 +275,42 @@ def streaming_tests(port, pid, spill):
         check(first_status(s, 5) == 413, "the limit for streamed uploads is enforced (413)")
 
 
+def default_limit_test(binary, spill):
+    """Streamed uploads together with the default limit for a client that is not signed in."""
+    port = free_port()
+    proc = subprocess.Popen([binary, str(port), spill, "default-limits"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        proc.stdout.readline()
+        time.sleep(0.3)
+        stranger = "X-Forwarded-For: 203.0.113.5\r\n"
+        with socket.create_connection(("127.0.0.1", port)) as s:
+            s.sendall(raw_head("/upload.webem", 5 * 1024 * 1024, stranger))
+            check(first_status(s, 5) == 401, "a large upload without a login is refused on its head (401)")
+            check(not files_in(spill), "and leaves no file")
+        # The whole body is sent before the answer is read; it is more than the
+        # 128 MiB that are discarded without a directory for uploads
+        chunk = bytes(1024 * 1024)
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as s:
+            s.sendall(raw_head("/upload.webem", 180 * len(chunk), stranger))
+            try:
+                for _ in range(180):
+                    s.sendall(chunk)
+                status = first_status(s, 10)
+            except OSError:
+                status = None
+            check(status == 401, "the answer reaches a client that sends 180 MB first")
+        data = os.urandom(5 * 1024 * 1024)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        status, answer = post(conn, "/upload.webem", multipart([("file", data, "application/octet-stream")]))
+        check(status == 200 and sorted(answer.decode().split()) == sorted(["streamed", line("file", data)]),
+              "the same upload of an administrator is written to disk")
+        conn.close()
+        check(wait_empty(spill), "no file left after it")
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def storage_failure_test(binary, unusable):
     """A directory that cannot be created (it is a file) must fail the upload."""
     port = free_port()
@@ -317,6 +353,7 @@ def main():
         parser_tests(port)
         buffer_test(port, proc.pid)
         streaming_tests(port, proc.pid, spill)
+        default_limit_test(sys.argv[1], spill)
         storage_failure_test(sys.argv[1], os.path.abspath(__file__))
     finally:
         proc.kill()

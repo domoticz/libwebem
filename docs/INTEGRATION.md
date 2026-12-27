@@ -133,7 +133,8 @@ server.RegisterActionCode("/action/save",
        const http::server::request& req,
        std::string& redirecturi)
     {
-        // process req.content / query parameters
+        // process the request parameters (the fields of a multipart form are
+        // there too; req.content is empty then)
         redirecturi = "/settings?saved=1";
     });
 ```
@@ -800,7 +801,8 @@ actually breached, so the client can act on it:
 The answer is given on the head of the request, without waiting for the body.
 Many clients send the whole body before they read anything, so the server then
 shuts down only its sending side and discards what still arrives until the
-client closes: at most 5 seconds without data, 30 seconds in total and 128 MiB.
+client closes: at most 5 seconds without data, 30 seconds in total and 128 MiB
+(`max_spill_body_size` + 32 MiB when uploads go to disk).
 A client that needs longer than that for its body sees a connection error.
 
 The 503 is the only one of these worth retrying: the body would have fit, the
