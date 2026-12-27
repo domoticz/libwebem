@@ -15,6 +15,7 @@
 #include <string>
 #include <fstream>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <boost/algorithm/string.hpp>
 
@@ -151,6 +152,15 @@ void reply::reset()
 	download_path.clear();
 	download_name.clear();
 	download_content_type.clear();
+	download_remover.reset();
+}
+
+bool download_file_remover::remove()
+{
+	if (done_)
+		return true;
+	done_ = true;
+	return (std::remove(file_path_.c_str()) == 0) || !utils::file_exists(file_path_.c_str());
 }
 
 namespace stock_replies {
@@ -309,7 +319,7 @@ void reply::add_security_headers(reply *rep, bool is_tls)
 void reply::add_security_headers(reply *rep, bool is_tls, const std::string &content_security_policy)
 {
 	if (is_tls)
-		add_header(rep, "Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload", true);
+		add_header(rep, "Strict-Transport-Security", "max-age=31536000; includeSubDomains", true);
 	add_header(rep, "X-Content-Type-Options", "nosniff", true);
 	// A page that sends its own policy (for example a self-contained document
 	// with inline script) keeps it.
@@ -468,6 +478,15 @@ bool reply::set_download_file(reply* rep, const std::string& file_path, const st
 	rep->download_path = file_path;
 	rep->download_name = attachment;
 	rep->download_content_type = content_type;
+	return true;
+}
+
+bool reply::set_download_file(reply* rep, const std::string& file_path, const std::string& attachment, const std::string& content_type, bool delete_after)
+{
+	if (!set_download_file(rep, file_path, attachment, content_type))
+		return false;
+	if (delete_after)
+		rep->download_remover = std::make_shared<download_file_remover>(file_path);
 	return true;
 }
 

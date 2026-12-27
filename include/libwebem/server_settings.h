@@ -91,6 +91,8 @@ public:
 			", max_header_count=" + std::to_string(max_header_count) +
 			", max_request_size=" + std::to_string(max_request_size) +
 			", max_request_body_size=" + std::to_string(max_request_body_size) +
+			", max_unauthenticated_body_size=" + std::to_string(max_unauthenticated_body_size) +
+			", parse_multipart_when_not_signed_in=" + (parse_multipart_when_not_signed_in ? "true" : "false") +
 			", max_body_bytes_in_flight=" + std::to_string(max_body_bytes_in_flight) +
 			", min_request_body_rate=" + std::to_string(min_request_body_rate) +
 			", ws_max_frame_size=" + std::to_string(ws_max_frame_size) +
@@ -414,6 +416,33 @@ public:
 	/// named constant, so the value a real server pushes into the parser and
 	/// the value a default-constructed parser enforces cannot drift apart.
 	size_t max_request_body_size{ request_parser::kDefaultMaxRequestBodySize };
+
+	/// Largest request body, in bytes, accepted from a client that is not
+	/// signed in. 0 disables the check, leaving max_request_body_size for
+	/// everyone.
+	///
+	/// Without it anyone who can reach the port can have a body of the full
+	/// max_request_body_size buffered before the request is refused, and a few of
+	/// them together use up max_body_bytes_in_flight for the signed-in users.
+	///
+	/// Checked when the request head is complete, before any of the body is read:
+	/// a request that declares more than this must carry valid credentials
+	/// (session cookie, Authorization header or a trusted network address, the
+	/// same check the request itself gets) or it is answered with a 401 and the
+	/// connection is closed. The upload of a signed-in user is only bounded by
+	/// max_request_body_size. For such a request with Basic credentials the
+	/// login_attempt hooks are called twice, once for this check.
+	///
+	/// A page registered with bypassAuthentication, or a whitelisted command, that
+	/// has to take more than this from a client without credentials needs a higher
+	/// value here.
+	size_t max_unauthenticated_body_size{ 1024 * 1024 };
+
+	/// Whether the multipart/form-data body of a request that is not signed in is
+	/// parsed into request::parameters. Such a request only gets that far for a
+	/// whitelisted page or command. Set to false when none of those takes a
+	/// multipart body: it is then ignored and the page sees only the query string.
+	bool parse_multipart_when_not_signed_in{ true };
 
 	/// Server-wide budget, in bytes, of request-body data currently being
 	/// received across ALL connections at once. max_request_body_size above

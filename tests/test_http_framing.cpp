@@ -275,6 +275,36 @@ static void test_obs_fold_rejected()
 // cannot be a continuation of anything, so it takes the ordinary
 // bad-request path through header_line_start regardless -- included for
 // completeness alongside the continuation case above.
+// Empty lines before a request line are skipped (RFC 9112 section 2.2), other
+// white space is not, and only empty lines are no request yet.
+static void test_empty_lines_before_request_skipped()
+{
+    std::string raw = "\r\n\n\r\nGET /x HTTP/1.1\r\nHost: a\r\n\r\n";
+    const char *pos = raw.data();
+    const char *end = raw.data() + raw.size();
+    request req;
+    request_parser::reject_reason reason;
+    boost::tribool r = parse_one(req, pos, end, reason);
+    CHECK(bool(r) == true);
+    CHECK(req.method == "GET");
+    CHECK(req.uri == "/x");
+    CHECK(pos == end);
+
+    std::string empty = "\r\n\r\n";
+    pos = empty.data();
+    end = empty.data() + empty.size();
+    request none;
+    r = parse_one(none, pos, end, reason);
+    CHECK(boost::indeterminate(r));
+
+    std::string blank = " GET /x HTTP/1.1\r\n\r\n";
+    pos = blank.data();
+    end = blank.data() + blank.size();
+    request refused;
+    r = parse_one(refused, pos, end, reason);
+    CHECK(bool(!r) == true);
+}
+
 static void test_leading_whitespace_before_any_header_rejected()
 {
     std::string raw = "GET /x HTTP/1.1\r\n \r\n\r\n";
@@ -752,8 +782,83 @@ static void test_connection_header_token_matching()
     CHECK(header_has_token(",", "close") == false);
 }
 
+// A version number is one digit on either side of the dot; with more the
+// numbers used to be added up without a limit, past the range of an int.
+static void test_http_version_is_two_digits()
+{
+    const std::vector<std::pair<std::string, bool>> versions = {
+        { "1.1", true }, { "1.0", true },
+        { "11.1", false }, { "1.10", false }, { "99999999999.1", false }, { "1.99999999999", false },
+    };
+    for (const auto &version : versions)
+    {
+        std::string raw = "GET /x HTTP/" + version.first + "\r\nHost: x\r\n\r\n";
+        const char *pos = raw.data();
+        request req;
+        request_parser::reject_reason reason = request_parser::reject_reason::none;
+        boost::tribool r = parse_one(req, pos, raw.data() + raw.size(), reason);
+        CHECK(bool(r) == version.second);
+        if (!version.second)
+            CHECK(reason == request_parser::reject_reason::bad_request);
+    }
+}
+
+static void test_content_length_is_digits_only()
+{
+    for (const std::string value : { " 5", "+5", "-5", "5 ", "0x5", "5,5", "", "\xB2" })
+    {
+        std::string raw = "POST /x HTTP/1.1\r\nContent-Length: " + value + "\r\n\r\nHELLO";
+        const char *pos = raw.data();
+        request req;
+        request_parser::reject_reason reason = request_parser::reject_reason::none;
+        boost::tribool r = parse_one(req, pos, raw.data() + raw.size(), reason);
+        CHECK(bool(!r) == true);
+        CHECK(reason == request_parser::reject_reason::bad_request);
+    }
+
+    // More digits than a long holds is too large, not a wrapped small number
+    std::string raw = "POST /x HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n";
+    const char *pos = raw.data();
+    request req;
+    request_parser::reject_reason reason = request_parser::reject_reason::none;
+    boost::tribool r = parse_one(req, pos, raw.data() + raw.size(), reason);
+    CHECK(bool(!r) == true);
+    CHECK(reason == request_parser::reject_reason::body_too_large);
+}
+
+// The check on who sends a body sees the whole head, comes before the budget,
+// and can refuse the request without any of the body having arrived.
+static void test_body_authorization_check()
+{
+    std::string raw = "POST /x HTTP/1.1\r\nContent-Length: 5\r\nCookie: a=b\r\n\r\n";
+    const char *pos = raw.data();
+    const char *end = raw.data() + raw.size();
+    request_parser parser;
+    bool budgetAsked = false;
+    long seen_length = -1;
+    std::string seen_cookie;
+    parser.set_body_admission_check([&](long) { budgetAsked = true; return true; });
+    parser.set_body_authorization_check([&](const request &req, long content_length) {
+        const char *cookie = request::get_req_header(&req, "Cookie");
+        seen_cookie = cookie ? cookie : "";
+        seen_length = content_length;
+        return false;
+    });
+    request req;
+    boost::tribool r;
+    boost::tie(r, boost::tuples::ignore) = parser.parse(req, pos, end);
+    CHECK(bool(!r) == true);
+    CHECK(parser.last_reject_reason() == request_parser::reject_reason::body_not_authenticated);
+    CHECK(seen_length == 5);
+    CHECK(seen_cookie == "a=b");
+    CHECK(budgetAsked == false);
+}
+
 int main()
 {
+    test_http_version_is_two_digits();
+    test_content_length_is_digits_only();
+    test_body_authorization_check();
     test_connection_header_token_matching();
     test_normal_get_no_body();
     test_normal_post_with_body();
@@ -764,6 +869,7 @@ int main()
     test_disagreeing_duplicate_content_length_rejected();
     test_agreeing_duplicate_content_length_accepted();
     test_obs_fold_rejected();
+    test_empty_lines_before_request_skipped();
     test_leading_whitespace_before_any_header_rejected();
     test_configurable_body_size_cap_rejected();
     test_configurable_body_size_cap_accepts_at_limit();

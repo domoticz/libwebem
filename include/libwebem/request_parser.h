@@ -64,7 +64,10 @@ public:
     /// -> 503.
     body_budget_exhausted,
     /// A body meant for disk could not be written there. -> 503.
-    body_storage_failed
+    body_storage_failed,
+    /// The body is larger than a client that is not signed in may send
+    /// (max_unauthenticated_body_size). -> 401.
+    body_not_authenticated
   };
 
   /// Valid to call once consume()/parse() has returned false; meaningless otherwise.
@@ -136,6 +139,13 @@ public:
     body_file_max_size_ = max_size;
     body_file_hook_ = std::move(open);
   }
+
+  /// Install a callback consulted right before the admission check above, for
+  /// the same requests, with the complete request head and the declared content
+  /// length. Returning false rejects the request with
+  /// reject_reason::body_not_authenticated before any of the body is read or
+  /// budgeted. Left unset (the default), no such check is performed.
+  void set_body_authorization_check(std::function<bool(const request &req, long content_length)> check) { body_authorization_check_ = std::move(check); }
 
   /// Bytes of the current request's header block processed so far (see
   /// bytes_consumed_ below). Exposed read-only for diagnostics and for tests
@@ -261,6 +271,9 @@ private:
   std::function<bool(request &)> body_file_hook_;
   size_t body_file_threshold_{ 0 };
   size_t body_file_max_size_{ 0 };
+
+  /// See set_body_authorization_check() above. Unset by default.
+  std::function<bool(const request &req, long content_length)> body_authorization_check_;
 };
 
 } // namespace server

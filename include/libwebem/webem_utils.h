@@ -128,6 +128,24 @@ namespace utils {
     /// including an embedded NUL. Used to reject malformed/decoded request paths.
     bool contains_control_chars(const std::string& s);
 
+    /// True if a segment of path means something else than a plain file name to
+    /// Windows: a device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, CONIN$,
+    /// CONOUT$, in any case and also with an extension), a ':' (a drive or an
+    /// alternate data stream), or a dot or blank at its end, which Windows drops.
+    bool is_special_windows_path(const std::string& path);
+
+    /// True if a parameter or header of this name holds a user name, a password or
+    /// another secret (token, session, key, code, ...). Not case-sensitive.
+    bool is_secret_name(const std::string& name);
+
+    /// The URI (or another text that may hold one) with the value of each query
+    /// parameter for which is_secret_name() is true replaced by "***", for a log.
+    std::string mask_query_secrets(const std::string& uri);
+
+    /// Reads a decimal number of at most three digits and nothing else. Returns
+    /// false, leaving value alone, for any other text or a value above max_value.
+    bool parse_small_number(const std::string& text, int max_value, int& value);
+
     /// True if the comma-separated header value `value` contains `token` as a
     /// whole, case-insensitive element -- the form RFC 9110 s5.6.1 defines for
     /// list-valued headers such as Connection ("keep-alive, Upgrade").

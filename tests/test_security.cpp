@@ -33,9 +33,14 @@
 #include <boost/logic/tribool.hpp>
 #include <boost/asio.hpp>
 
+#include <chrono>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <map>
 #include <memory>
+#include <new>
 #include <string>
 #include <set>
 #include <vector>
@@ -1111,8 +1116,239 @@ static void test_parameter_parsing_consistency()
     }
 }
 
+// Parses body as multipart/form-data, or gives an empty set when it is refused.
+static std::multimap<std::string, std::string> parse_multipart(const std::string &body, bool &ok)
+{
+    server_settings s;
+    s.listening_address = "127.0.0.1";
+    s.listening_port = std::to_string(free_tcp_port());
+    cWebem web(s, "./www");
+    request req;
+    req.method = "POST";
+    req.uri = "/json.htm";
+    req.headers.push_back({"Content-Type", "multipart/form-data; boundary=XyZ"});
+    req.content = body;
+    ok = web.ParseRequestBody(req);
+    web.Stop();
+    return req.parameters;
+}
+
+static void test_multipart_body()
+{
+    const std::string field = "--XyZ\r\nContent-Disposition: form-data; name=\"";
+    bool ok = false;
+
+    // Values are taken byte for byte: line ends, NUL and '+' included
+    const std::string binary("a\r\n\0+--Xy\r\n\r\n", 14);
+    auto p = parse_multipart(field + "one\"\r\n\r\n1+1\r\n"
+                                 + field + "file\"; filename=\"x.zip\"\r\nContent-Type: application/zip\r\n\r\n" + binary + "\r\n"
+                                 + field + "empty\"\r\n\r\n\r\n--XyZ--\r\n", ok);
+    CHECK(ok);
+    CHECK(p.size() == 3);
+    CHECK(request::findValue(&p, "one") == "1+1");
+    CHECK(request::findValue(&p, "file") == binary);
+    CHECK(p.count("empty") == 1 && request::findValue(&p, "empty").empty());
+
+    // Cut off anywhere, it is refused or gives the parts that were complete
+    const std::string body = field + "one\"\r\n\r\n1\r\n--XyZ--\r\n";
+    for (size_t len = 0; len < body.size(); len++)
+    {
+        p = parse_multipart(body.substr(0, len), ok);
+        if (ok && len > 0)
+            CHECK(len == 7); // just the boundary line
+        CHECK(p.empty() || request::findValue(&p, "one") == "1");
+    }
+
+    // The boundary right after the blank line: the value used to become all
+    // that was left of the body, once for every such part
+    p = parse_multipart(field + "one\"\r\n\r\n--XyZ\r\n" + std::string(1000, 'x'), ok);
+    CHECK(!ok);
+    CHECK(p.empty());
+
+    // A boundary line of any length would make every search for it slow
+    CHECK((parse_multipart("--" + std::string(1000, 'b') + "\r\n", ok), !ok));
+    CHECK((parse_multipart("--" + std::string(70, 'b') + "\r\n", ok), ok));
+}
+
+// The time to parse must grow with the size, not with its square. Both bodies
+// took minutes when every '+' and every part went over all that was left.
+static void test_body_parsing_is_linear()
+{
+    const auto start = std::chrono::steady_clock::now();
+
+    std::multimap<std::string, std::string> p;
+    cWebem::ParseUrlEncodedParameters("x=" + std::string(8 * 1024 * 1024, '+'), p);
+    CHECK(request::findValue(&p, "x") == std::string(8 * 1024 * 1024, ' '));
+
+    std::string body;
+    for (int i = 0; i < 100000; i++)
+        body += "--XyZ\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\r\n";
+    bool ok = false;
+    p = parse_multipart(body + "--XyZ--\r\n", ok);
+    CHECK(ok);
+    CHECK(p.size() == 100000);
+
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(20));
+}
+
+static void test_special_windows_paths()
+{
+    for (const char *path : { "/con", "/CON", "/Prn.txt", "/aux.js", "/nul", "/nul.tar.gz", "/com1", "/COM9.css", "/lpt1",
+                              "/LPT9.x", "/conin$", "/CONOUT$", "/con .txt", "/a/nul/b.js", "/a\\aux", "/com\xC2\xB9",
+                              "/lpt\xB3.txt", "/a.js:stream", "/a.js::$DATA", "/c:/x", "/a.js.", "/a.js ", "/dir./a.js",
+                              "/dir /a.js", "/..", "/..." })
+        CHECK(utils::is_special_windows_path(path));
+    for (const char *path : { "", "/", "//", "/index.html", "/console.js", "/com.js", "/com0.js", "/com10.js", "/com1x.js",
+                              "/lpt.css", "/auxiliary.css", "/null.png", "/a/con-fig.js", "/.well-known/x", "/a b.txt",
+                              "/file.con", "/connection.js", "/chunk-AUX1.js" })
+        CHECK(!utils::is_special_windows_path(path));
+}
+
+static void test_mask_query_secrets()
+{
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        { "", "" },
+        { "/index.html", "/index.html" },
+        { "/json.htm?type=command&param=logincheck&idx=12", "/json.htm?type=command&param=logincheck&idx=12" },
+        { "/a?username=bob&password=x&idx=1", "/a?username=***&password=***&idx=1" },
+        { "/a?PassWord=x&Access_Token=y&SID=z&code=q", "/a?PassWord=***&Access_Token=***&SID=***&code=***" },
+        { "/a?p%61ssword=x&b=1", "/a?p%61ssword=***&b=1" },
+        // Any character but a plain '&' can be part of the value
+        { "/a?pwd=x;y?z#=%26q&b=1", "/a?pwd=***&b=1" },
+        { "/a?next=/login%3Fpassword%3Dsecret%26x&b=1", "/a?next=/login%3Fpassword%3D***&b=1" },
+        { "/a?b=1;token=x", "/a?b=1;token=***" },
+        { "/a?password", "/a?password" },
+        { "/a?password=", "/a?password=***" },
+        { "/a?b=%&c=%4&key=%zz", "/a?b=%&c=%4&key=***" },
+        { "https://host/x?session=1", "https://host/x?session=***" },
+    };
+    for (const auto &c : cases)
+    {
+        CHECK(utils::mask_query_secrets(c.first) == c.second);
+    }
+    for (const char *name : { "user", "X-Api-Key", "sessionid", "client_secret", "otp" })
+        CHECK(utils::is_secret_name(name));
+    for (const char *name : { "", "idx", "type", "param", "encoding", "Accept", "Host" })
+        CHECK(!utils::is_secret_name(name));
+}
+
+namespace {
+/// Keeps the lines of one level
+class ErrorLogger : public IWebServerLogger
+{
+public:
+    void Log(LogLevel level, const char *fmt, ...) override
+    {
+        if (level != LogLevel::Error)
+            return;
+        char text[1024];
+        va_list args;
+        va_start(args, fmt);
+        std::vsnprintf(text, sizeof(text), fmt, args);
+        va_end(args);
+        lines.push_back(text);
+    }
+    void Debug(DebugCategory, const char *, ...) override {}
+    std::vector<std::string> lines;
+};
+} // namespace
+
+static void test_trusted_network_refusal_is_logged()
+{
+    server_settings s;
+    s.listening_address = "127.0.0.1";
+    s.listening_port = std::to_string(free_tcp_port());
+    auto logger = std::make_shared<ErrorLogger>();
+    cWebem web(s, "./www", logger);
+    logger->lines.clear();
+
+    // One entry for each way to be refused, with the text shown for it
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        { "10.*.*.*.*", "(10.*.*.*.*)" },
+        { "10.x.*", "(10.x.*)" },
+        { "10.0.0.0/", "(10.0.0.0/)" },
+        { "/8", "(/8)" },
+        { "10.0.0.x/8", "(10.0.0.x/8)" },
+        { "10.0.0.0/33", "(10.0.0.0/33)" },
+        { "10.0.0.0/8\r\nforged", "(10.0.0.0/8??forged)" },
+        { "not a host", "(not a host)" },
+    };
+    for (const auto &c : cases)
+    {
+        logger->lines.clear();
+        web.AddTrustedNetworks(c.first);
+        CHECK(logger->lines.size() == 1);
+        CHECK(!logger->lines.empty() && (logger->lines[0].find(c.second) != std::string::npos));
+    }
+    CHECK(web.m_localnetworks.empty());
+    logger->lines.clear();
+    web.AddTrustedNetworks("10.0.0.0/8");
+    CHECK(logger->lines.empty());
+    web.Stop();
+}
+
+static void test_trusted_network_ranges()
+{
+    server_settings s;
+    s.listening_address = "127.0.0.1";
+    s.listening_port = std::to_string(free_tcp_port());
+    cWebem web(s, "./www");
+
+    // Refused: a prefix that wraps to a small one trusts far too much, and too
+    // many wildcard parts run over the end of the mask
+    for (const std::string network : { std::string("10.0.0.0/256"), std::string("10.0.0.0/33"), std::string("10.0.0.0/-1"),
+                                       std::string("10.0.0.0/99999999999999"), std::string("10.0.0.0/x"), std::string("10.0.0.0/8x"),
+                                       std::string("10.0.0.0/"), std::string("fd00::/129"), std::string("fd00::/256"),
+                                       std::string("10.*.*.*.*"), std::string("1:2:3:4:5:6:7:8:*") })
+    {
+        bool threw = false;
+        try { web.AddTrustedNetworks(network); } catch (...) { threw = true; }
+        CHECK(!threw);
+        CHECK(web.m_localnetworks.empty());
+    }
+    CHECK(!web.IsHostInTrustedNetworks("192.0.2.1"));
+
+    web.AddTrustedNetworks("10.0.0.0/8");
+    web.AddTrustedNetworks("192.168.1.*");
+    web.AddTrustedNetworks("172.16.0.0/ 12");
+    web.AddTrustedNetworks("fd00::/64");
+    CHECK(web.m_localnetworks.size() == 4);
+    CHECK(web.IsHostInTrustedNetworks("10.200.1.1"));
+    CHECK(!web.IsHostInTrustedNetworks("11.0.0.1"));
+    CHECK(web.IsHostInTrustedNetworks("192.168.1.77"));
+    CHECK(!web.IsHostInTrustedNetworks("192.168.2.77"));
+    CHECK(web.IsHostInTrustedNetworks("172.31.0.1"));
+    CHECK(!web.IsHostInTrustedNetworks("172.32.0.1"));
+    CHECK(web.IsHostInTrustedNetworks("fd00::1"));
+    CHECK(!web.IsHostInTrustedNetworks("fd00:0:0:1::1"));
+    web.Stop();
+}
+
+static void test_compression_mode_default()
+{
+    // On the heap, over memory that held something else
+    server_settings s;
+    s.listening_address = "127.0.0.1";
+    s.listening_port = std::to_string(free_tcp_port());
+    void *memory = ::operator new(sizeof(cWebem));
+    std::memset(memory, 0x5A, sizeof(cWebem));
+    cWebem *web = new (memory) cWebem(s, "./www");
+    CHECK(web->m_gzipmode == WWW_USE_GZIP);
+    web->Stop();
+    web->~cWebem();
+    ::operator delete(memory);
+}
+
 int main()
 {
+    test_multipart_body();
+    test_body_parsing_is_linear();
+    test_special_windows_paths();
+    test_trusted_network_ranges();
+    test_trusted_network_refusal_is_logged();
+    test_mask_query_secrets();
+    test_compression_mode_default();
+
     test_secure_token();
     test_constant_time_equals();
     test_hashes();

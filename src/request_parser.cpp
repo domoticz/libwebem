@@ -52,6 +52,10 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
   switch (state_)
   {
   case method_start:
+    // Empty lines before a request are skipped (RFC 9112 section 2.2): some
+    // clients send one after a body. They count towards max_request_size.
+    if (input == '\r' || input == '\n')
+      return boost::indeterminate;
     if (!is_char(input) || is_ctl(input) || is_tspecial(input))
     {
       reject_reason_ = reject_reason::bad_request;
@@ -182,14 +186,10 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
       return false;
     }
   case http_version_major:
+    // A version number is a single digit (RFC 9112 s2.3)
     if (input == '.')
     {
       state_ = http_version_minor_start;
-      return boost::indeterminate;
-    }
-    else if (is_digit(input))
-    {
-      req.http_version_major = req.http_version_major * 10 + input - '0';
       return boost::indeterminate;
     }
     else
@@ -210,14 +210,10 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
       return false;
     }
   case http_version_minor:
+    // A version number is a single digit (RFC 9112 s2.3)
     if (input == '\r')
     {
       state_ = expecting_newline_1;
-      return boost::indeterminate;
-    }
-    else if (is_digit(input))
-    {
-      req.http_version_minor = req.http_version_minor * 10 + input - '0';
       return boost::indeterminate;
     }
     else
@@ -367,19 +363,19 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
 				  // Parse strictly: reject non-numeric, negative, or out-of-range values.
 				  // A negative/malformed length previously flowed into
 				  // std::string(pInput, content_length) as a huge size_t -> crash (DoS).
-				  const char *cl_cstr = ph.value.c_str();
-				  char *cl_endp = nullptr;
-				  long cl_parsed = std::strtol(cl_cstr, &cl_endp, 10);
+				  // Digits only: strtol would also take leading blanks and a sign, and
+				  // clamps a value that is out of range to LONG_MAX (too large below).
+				  if (ph.value.empty() || (ph.value.find_first_not_of("0123456789") != std::string::npos))
+				  {
+					  reject_reason_ = reject_reason::bad_request;
+					  return false; // Request rejected - not a valid non-negative integer
+				  }
+				  const long cl_parsed = std::strtol(ph.value.c_str(), nullptr, 10);
 				  // req.content_length is an int, so the cap enforced here must stay
 				  // well below INT_MAX or the static_cast below could wrap; the
 				  // static_assert makes that dependency explicit if the cap ever grows.
 				  static_assert(kMaxContentLength <= std::numeric_limits<int>::max(),
 					  "kMaxContentLength must fit in req.content_length (int) without overflow");
-				  if (cl_endp == cl_cstr || *cl_endp != '\0' || cl_parsed < 0)
-				  {
-					  reject_reason_ = reject_reason::bad_request;
-					  return false; // Request rejected - not a valid non-negative integer
-				  }
 				  // Whether the body may go to disk is only known once all headers are
 				  // in, so until then allow for the larger of the two limits
 				  const long file_limit = body_file_hook_
@@ -449,6 +445,15 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
 		  if (req.content_length == 0)
 		  {
 			  return true;
+		  }
+
+		  // A large body is only read from a client that is signed in (see
+		  // set_body_authorization_check / server_settings::max_unauthenticated_body_size).
+		  // Before the budget below, so a refused request never takes a share of it.
+		  if (body_authorization_check_ && !body_authorization_check_(req, req.content_length))
+		  {
+			  reject_reason_ = reject_reason::body_not_authenticated;
+			  return false; // Request rejected - body too large for a client that is not signed in
 		  }
 
 		  // Server-wide, cross-connection budget of in-flight request-body bytes

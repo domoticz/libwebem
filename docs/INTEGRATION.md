@@ -163,6 +163,18 @@ server.RegisterPageCode("/backup.db",
     });
 ```
 
+- A file made for this one download can be deleted afterwards: pass `true` as
+  the fifth argument, `delete_after`:
+
+  ```cpp
+  reply::set_download_file(&rep, tempPath, "backup.db", "application/octet-stream", true);
+  ```
+
+  libwebem closes and deletes it after the last byte, and also when the client
+  goes away halfway, for a `HEAD` request, when the file cannot be opened, or
+  when the server is destroyed. Use a file name of its own per request. When the
+  call returns `false` the file is not deleted and stays yours. A process that
+  crashes leaves the file behind.
 - The file is read and written in 256 KB chunks, one at a time, so a download
   of any size costs one open file and one 256 KB buffer, over HTTP and HTTPS.
 - `Content-Length` is the file size when the transfer starts. A file that is
@@ -713,6 +725,7 @@ server.RegisterWhitelistCommandsString("getversion");
 | Setting | Default | Bounds |
 |---|---|---|
 | `max_request_body_size` | 100 MB | One request's declared `Content-Length` |
+| `max_unauthenticated_body_size` | 1 MB | The same, for a client that is not signed in (0 = no separate limit) |
 | `max_body_bytes_in_flight` | 128 MB | All request bodies being received at once, server-wide |
 | `min_request_body_rate` | 64 KiB/s | Throughput floor a body must beat (see below) |
 
@@ -735,6 +748,14 @@ settings.max_body_bytes_in_flight = 128u * 1024 * 1024;  // keep >= the above
 Neither may exceed `request_parser::kMaxContentLength` (100 MB), which is
 compiled in rather than configurable because the receive buffer is sized from
 it. `max_request_body_size` defaults to exactly that ceiling.
+
+`max_unauthenticated_body_size` keeps a client without credentials from filling
+that budget. It is checked when the request head is complete, before any of the
+body is read, with the same authentication check the request itself gets. Raise
+it when a page registered with `bypassAuthentication`, or a whitelisted URL or
+command, has to take a larger body. When none of those takes a
+`multipart/form-data` body, set `parse_multipart_when_not_signed_in` to `false`
+as well, so that such a body is not parsed.
 
 #### Timeouts on large uploads
 
@@ -773,7 +794,14 @@ actually breached, so the client can act on it:
 | URI longer than `max_request_line_length` | `414 URI Too Long` |
 | Header block, header count, or single header too large | `431 Request Header Fields Too Large` |
 | Declared body over `max_request_body_size` / `kMaxContentLength` | `413 Payload Too Large` |
+| Declared body over `max_unauthenticated_body_size`, not signed in | `401 Unauthorized` |
 | Server-wide `max_body_bytes_in_flight` momentarily exhausted | `503 Service Unavailable` |
+
+The answer is given on the head of the request, without waiting for the body.
+Many clients send the whole body before they read anything, so the server then
+shuts down only its sending side and discards what still arrives until the
+client closes: at most 5 seconds without data, 30 seconds in total and 128 MiB.
+A client that needs longer than that for its body sees a connection error.
 
 The 503 is the only one of these worth retrying: the body would have fit, the
 server just had no room for it at that moment.

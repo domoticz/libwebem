@@ -57,6 +57,14 @@ namespace http
 			/// Stop the server.
 			void stop();
 
+			/// Whether an error caused by the client at remote_address should be logged
+			/// at Status level now, see connection_manager::should_log_client_error().
+			/// Only from the io thread, so while handling a request.
+			bool should_log_client_error(const std::string &remote_address)
+			{
+				return connection_manager_.should_log_client_error(remote_address);
+			}
+
 			/// Print server settings to string (debug purpose)
 			virtual std::string to_string() const
 			{

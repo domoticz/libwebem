@@ -13,12 +13,24 @@
 // a multi-chunk transfer (matching the plan's verification recipe: "loop many
 // download requests, aborting each after the first chunk").
 //
+// "/api/download-once?f=<name>&delete=<0|1>&deny=<0|1>" creates a file of 8 MB
+// (more than the socket buffers hold) and sends it with
+// reply::set_download_file(), asking for its deletion with delete=1. With
+// deny=1 (Windows) it cannot be opened, though it can be deleted. A line on
+// standard input stops the server.
+//
 #include <libwebem/cWebem.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <string>
+#include <thread>
+#ifdef WIN32
+#include <windows.h>
+#endif
 
 using namespace http::server;
 
@@ -81,6 +93,82 @@ int main(int argc, char **argv)
 			rep.content = std::string(kPayloadPath) + "\r\n" + "a\r\nX-Injected: 1";
 		},
 		/*bypassAuthentication=*/true);
+
+	server.RegisterPageCode(
+		"/api/download-once",
+		[](WebEmSession &, const request &req, reply &rep) {
+			const std::string name = request::findValue(&req, "f");
+			{
+				std::ofstream f(name, std::ios::binary | std::ios::trunc);
+				const std::string chunk(1024 * 1024, 'y');
+				for (int i = 0; i < 8; ++i)
+					f.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+			}
+#ifdef WIN32
+			if (request::findValue(&req, "deny") == "1")
+			{
+				// Kept until the process ends: nobody else may read the file
+				CreateFileA(name.c_str(), GENERIC_READ, FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+			}
+#endif
+			if (request::findValue(&req, "delete") == "1")
+				reply::set_download_file(&rep, name, "backup.bin", "", true);
+			else
+				reply::set_download_file(&rep, name, "backup.bin");
+		},
+		/*bypassAuthentication=*/true);
+
+	// More than the socket buffers hold, so its write is under way for as long
+	// as the client does not read
+	server.RegisterPageCode(
+		"/api/big",
+		[](WebEmSession &, const request &, reply &rep) {
+			rep.content.assign(32 * 1024 * 1024, 'b');
+			rep.status = reply::ok;
+		},
+		/*bypassAuthentication=*/true);
+
+	// Occupies the io thread, so the write before it ends in the meantime
+	server.RegisterPageCode(
+		"/api/slow",
+		[](WebEmSession &, const request &, reply &rep) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+			rep.content = "last answer";
+			rep.status = reply::ok;
+		},
+		/*bypassAuthentication=*/true);
+
+	// One write, and time for the client to close its side before it is made
+	server.RegisterPageCode(
+		"/api/short",
+		[](WebEmSession &, const request &, reply &rep) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			rep.content.assign(60000, 's');
+			rep.status = reply::ok;
+		},
+		/*bypassAuthentication=*/true);
+
+	// An event stream without events: only the keepalive comment is sent
+	server.RegisterPageCode(
+		"/api/events",
+		[](WebEmSession &, const request &, reply &rep) {
+			rep.status = reply::sse_stream;
+		},
+		/*bypassAuthentication=*/true);
+
+	server.RegisterPageCode(
+		"/api/slow-download",
+		[](WebEmSession &, const request &, reply &rep) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+			reply::set_download_file(&rep, kPayloadPath, "payload.bin");
+		},
+		/*bypassAuthentication=*/true);
+
+	std::thread([&server] {
+		std::string line;
+		if (std::getline(std::cin, line))
+			server.Stop();
+	}).detach();
 
 	std::printf("READY %s\n", settings.listening_port.c_str());
 	std::fflush(stdout);

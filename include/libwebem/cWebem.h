@@ -123,10 +123,13 @@ namespace http
 			/// Handle a request and produce a reply.
 			void handle_request(const request &req, reply &rep) override;
 			bool accept_body_file(const request &req) override;
+			/// Called when only the head of the request has been received.
+			bool may_send_large_body(const request &req) override;
+			void refuse_large_body(const request &req, reply &rep) override;
 			bool CheckUserAuthorization(std::string &user, const request &req);
 
 				private:
-			/// Work out who is calling, looking through a trusted proxy. False
+			/// Fill in the addresses of session, looking through a trusted proxy. False
 			/// when the proxy headers are unacceptable and the request must be
 			/// refused. originHost is set when it replaces the peer address.
 			bool identify_client(const request &req, WebEmSession &session, std::string &originHost, bool &bTrustedNetworkAllowed);
@@ -154,7 +157,12 @@ namespace http
 			bool IsIPInRange(const std::string &ip, const _tIPNetwork &ipnetwork, const bool &bIsIPv6);
 			int parse_auth_header(const request &req, struct ah *ah);
 			std::string generateAuthToken(const WebEmSession &session, const request &req);
-			bool checkAuthToken(WebEmSession &session);
+			/// remote_host: who sent the request, for the log; session.remote_host is
+			/// the address the session was started from.
+			bool checkAuthToken(WebEmSession &session, const std::string &remote_host);
+			/// True if authToken is the token stored for this session id. Knowing
+			/// just the id of somebody's session gives no say over that session.
+			bool IsAuthTokenValid(const std::string &sessionId, const std::string &authToken);
 			void removeAuthToken(const std::string &sessionId);
 			int check_password(struct ah *ah, const std::string &ha1);
 		};
@@ -395,7 +403,7 @@ namespace http
 			std::string m_actTheme;
 
 			void SetWebCompressionMode(_eWebCompressionMode gzmode);
-			_eWebCompressionMode m_gzipmode;
+			_eWebCompressionMode m_gzipmode{ WWW_USE_GZIP };
 
 			/// Set the session cookie name used in Set-Cookie / Cookie headers.
 			/// Defaults to "SID".

@@ -1,5 +1,118 @@
 # Upgrading libwebem
 
+## 1.35.0: limits for clients that are not signed in, stricter input checks
+
+No source change for most hosts. The ABI changed (`reply`, `server_settings`,
+`connection`, `request_parser` and the vtable of `request_handler`), so the
+version is 1.35.0 and hosts must be rebuilt against the new headers.
+
+New settings (`server_settings`):
+
+- `size_t max_unauthenticated_body_size` (default 1 MB, 0 = off). A request
+  that declares a larger body must carry valid credentials (session cookie,
+  `Authorization` header or a trusted network address); otherwise it gets `401`
+  before any of the body is read. The upload of a signed-in user, such as a
+  database restore, is still only bounded by `max_request_body_size`.
+  **Check this** if a page registered with `bypassAuthentication`, or a
+  whitelisted URL or command, takes more than 1 MB from a client without
+  credentials: raise the value. `login_attempt` hooks are called twice for an
+  upload above the limit with Basic credentials.
+- `bool parse_multipart_when_not_signed_in` (default `true`, as before). Set it
+  to `false` when no whitelisted page or command takes a multipart body.
+
+New calls:
+
+- `reply::set_download_file(rep, file_path, attachment, content_type,
+  delete_after)`. With `delete_after` true the file is deleted when the
+  connection is done with it, also after an aborted download. The existing
+  overloads are unchanged. See "Answering with a file from disk" in
+  `docs/INTEGRATION.md`.
+- `server_base::should_log_client_error(remote_address)`, the once per address
+  per interval check for log lines about a misbehaving client.
+- `request_handler::refuse_large_body(req, rep)` (virtual) makes the `401` for a
+  body above `max_unauthenticated_body_size`. `cWebem` answers as for any other
+  request that is not signed in: security headers, CORS headers, removal of the
+  session cookie, and `WWW-Authenticate` with `AUTH_BASIC`.
+- `utils::mask_query_secrets(uri)` and `utils::is_secret_name(name)`, for a host
+  that logs request URIs itself.
+
+Behavior changes:
+
+- **A session cookie with a wrong token** no longer ends the session it names,
+  and nothing of that session (id, user, rights) is left on the request. Before,
+  a request with only the id of a session could end it, and was handled with its
+  user and rights in the places that do not check for a signed-in user. Logout
+  only ends a session whose token was right.
+- **A refused request gets its answer through.** After a `400`, `401`, `413`,
+  `414`, `431`, `501` or `503` that is given before the whole request was read,
+  the connection was closed at once. With the body still arriving that was a TCP
+  reset, and the client saw a connection error instead of the answer. Now only
+  the sending side is shut down, and what the client still sends is discarded
+  until it closes: at most 5 seconds without data, 30 seconds in total and
+  128 MiB. Such a connection counts for the connection limits until then. These
+  answers now also carry `Connection: close`.
+- **A login with a cookie that is no longer valid** (unknown or expired session,
+  wrong token) gets a new session and cookie. Before, no cookie was sent, and the
+  user was asked to sign in again.
+- **The session cookie is found by its whole name.** Before, a cookie of another
+  server on the same host with a name that ends the same (`PHPSESSID` with the
+  default name `SID`) could hide it, and the user was asked to sign in again.
+- **After a restart, a session on a trusted network keeps its own user.** Before,
+  the requests with its cookie were handled as the administrator of the network.
+- **A client on a trusted network with an expired session cookie** is signed in
+  through the network, as without a cookie. Before, that one request was
+  refused.
+- **Log lines hold no session id, token or typed user name.** A session is shown
+  as the first 8 digits of the SHA-256 hash of its id. The line for a failed API
+  login is now `Failed login attempt from <address> (API)`: adjust a log filter
+  that matched the text after the address. The values of `Cookie`,
+  `Authorization` and `Proxy-Authorization`, and of any header with a name such as
+  `X-Api-Key`, are masked in the debug dump of the request headers. In that dump,
+  in the debug lines with the URI or the address of a redirect to TLS, and in the
+  access log (URI and `Referer`), the
+  value of a query parameter is shown as `***` when its name contains `user`,
+  `pass`, `pwd`, `token`, `session`, `secret`, `auth`, `key`, `credential`,
+  `signature`, `jwt`, `login`, `mail` or `verifier`, or is `sid`, `code`,
+  `seccode`, `pin` or `otp`. A secret in another place, such as the path, is not
+  recognized.
+- **On Windows** a static path with a device name (`/nul`, `/aux.js`), a `:`, or a
+  segment ending in a dot or blank gets `400`. On every platform only regular
+  files are served.
+- **Several requests in one packet are all answered.** Before, only the first one
+  was, and the others waited for more data or the read timeout. The next one is
+  handled when the answer before it is out.
+- **A client that closes its side right after a request** is no longer kept in
+  memory for 20 minutes, outside the connection limits.
+- **A request that comes in while the previous answer on the connection is still
+  being written** always gets its own answer. The last answer before a close
+  could be lost, and a download could be damaged.
+- **A long answer over a slow line is no longer cut off after 20 seconds.** The
+  read timeout only ends a connection whose client took nothing of the answer
+  for that long, and starts again when the answer is out.
+- **Empty lines before a request are skipped** (RFC 9112 section 2.2). Before, a
+  client that sends one after a body got a `400` as well.
+- **An event stream (SSE) gets its keepalive comment** every 20 seconds, so a
+  client that is gone is noticed. Before, the comment was never sent.
+- **API answers (`json.htm`) of a signed-in user** carry
+  `Cache-Control: no-store` instead of `no-cache`.
+- **Images from a page function** are `private` instead of `public` in
+  `Cache-Control` when the request is signed in, so the shared cache of a proxy
+  does not keep them for others. The browser still caches them for an hour.
+- **HSTS** (`reply::add_security_headers`) no longer contains `preload`.
+- **Request parsing:** each part of the HTTP version is one digit, and
+  `Content-Length` holds digits only (no sign, no second blank before it), else
+  `400`. A multipart boundary line longer than 128 characters is refused.
+- **`AddTrustedNetworks`** ignores an entry with an invalid prefix length
+  (`/264`, `/-1`, `/8x`) or too many wildcard parts, instead of trusting another
+  range than the one written. It no longer throws: every entry that is refused,
+  also for an invalid address or an unknown host name, gives one line at level
+  Error, `Trusted network (<entry>) is ignored: <reason>`. A host that relied on
+  the exception to report a wrong entry finds it there.
+- **CMake** accepts both `minizip::minizip` and `MINIZIP::minizip` as the name of
+  the minizip target, and turns ZIP support off when neither exists.
+- **The default compression mode** is now set to the documented `WWW_USE_GZIP`;
+  it was uninitialized for a host that never called `SetWebCompressionMode()`.
+
 ## 1.34.0: optional redirect of plain HTTP on the TLS port
 
 No source change for hosts, and no behavior change unless the new setting is

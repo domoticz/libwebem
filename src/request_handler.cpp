@@ -83,6 +83,12 @@ namespace http {
 namespace server {
 
 
+static bool is_regular_file(const std::string &path)
+{
+	struct stat sb;
+	return (stat(path.c_str(), &sb) == 0) && ((sb.st_mode & S_IFMT) == S_IFREG);
+}
+
 request_handler::request_handler(const std::string& doc_root, cWebem* webem, WebServerLogger logger)
   : doc_root_(doc_root), myWebem(webem), m_logger(std::move(logger))
 {
@@ -247,6 +253,11 @@ bool request_handler::not_modified(const std::string &full_path, const request &
 	return false;
 }
 
+void request_handler::refuse_large_body(const request& /*req*/, reply& rep)
+{
+  rep = reply::stock_reply(reply::unauthorized);
+}
+
 void request_handler::handle_request(const request& req, reply& rep)
 {
 	modify_info mInfo;
@@ -269,6 +280,15 @@ void request_handler::handle_request(const request &req, reply &rep, modify_info
 		if (!myWebem->IsBadRequestPath(request_path))
 		{
 			request_path = myWebem->ExtractRequestPath(request_path);
+#ifdef WIN32
+			// Before the path reaches any file function: Windows opens a device
+			// for "/aux.js", a file stream for "/a.js:b" and "a.js" for "/a.js."
+			if (utils::is_special_windows_path(request_path))
+			{
+				rep = reply::stock_reply(reply::bad_request);
+				return;
+			}
+#endif
 			full_path = doc_root_ + request_path;
 			struct stat sb;
 			int iStat = stat(full_path.c_str(), &sb);
@@ -387,7 +407,8 @@ void request_handler::handle_request(const request &req, reply &rep, modify_info
 			bIsCompressibleType = true;
 			// Let's see if there is an gzipped version of the source file
 			std::string full_path_withgz = full_path + ".gz";
-			is.open(full_path_withgz.c_str(), std::ios::in | std::ios::binary);
+			if (is_regular_file(full_path_withgz))
+				is.open(full_path_withgz.c_str(), std::ios::in | std::ios::binary);
 			if (is.is_open())
 			{
 				bHaveLoadedgzip = true;
@@ -396,7 +417,7 @@ void request_handler::handle_request(const request &req, reply &rep, modify_info
 			}
 		}
 
-		if (!is.is_open())
+		if (!is.is_open() && is_regular_file(full_path))
 		{
 			// Try opening the normal (non gzip'ped) source file
 			is.open(full_path.c_str(), std::ios::in | std::ios::binary);

@@ -55,6 +55,13 @@ namespace http {
 			return out;
 		}
 
+		/// Tells sessions apart in the log without giving the id away: whoever can
+		/// read the log must not be able to use a session found in it.
+		static std::string SessionIdForLog(const std::string &sessionId)
+		{
+			return sessionId.empty() ? std::string("none") : utils::GenerateSHA256Hash(sessionId).substr(0, 8);
+		}
+
 		/// True for the API endpoint. Takes the DECODED path without the query
 		/// string (what pages are dispatched on), never the raw URI: a substring
 		/// search of the raw URI misses "/%6Ason.htm" and "POST /json.htm" with
@@ -701,13 +708,7 @@ namespace http {
 					name = (eq == std::string::npos) ? segment : segment.substr(0, eq);
 					value = (eq == std::string::npos) ? std::string() : segment.substr(eq + 1);
 					// the browser sends blanks as +
-					while (true)
-					{
-						size_t plus = value.find('+');
-						if (plus == std::string::npos)
-							break;
-						value.replace(plus, 1, " ");
-					}
+					std::replace(value.begin(), value.end(), '+', ' ');
 					// now, url-decode only the value
 					std::string decoded;
 					request_handler::url_decode(value, decoded);
@@ -739,7 +740,7 @@ namespace http {
 
 		namespace {
 			/// Longest boundary line, RFC 2046 allows 70 characters plus the dashes
-			constexpr size_t kMaxBoundaryLine = 256;
+			constexpr size_t kMaxBoundaryLine = 128;
 			/// Longest header line of a multipart part
 			constexpr size_t kMaxPartHeader = 64 * 1024;
 			/// Largest text field of an upload that was streamed to disk
@@ -1100,13 +1101,16 @@ namespace http {
 				reply::add_header(&rep, "Content-Length", std::to_string(rep.content.size()));
 				if (!boost::algorithm::starts_with(strMimeType, "image"))
 				{
-					reply::add_header(&rep, "Cache-Control", "no-cache");
+					// The API answers of a signed-in user are not kept on disk by the browser
+					const bool bNoStore = !session.username.empty() && IsApiPath(request_path);
+					reply::add_header(&rep, "Cache-Control", bNoStore ? "no-store" : "no-cache");
 					reply::add_header(&rep, "Pragma", "no-cache");
 					ApplyCorsHeaders(rep, req);
 				}
 				else
 				{
-					reply::add_header(&rep, "Cache-Control", "max-age=3600, public");
+					// What a signed-in user gets is not for the shared cache of a proxy
+					reply::add_header(&rep, "Cache-Control", session.username.empty() ? "max-age=3600, public" : "max-age=3600, private");
 				}
 				// A type the page set itself is kept (a second Content-Type
 				// header would leave the browser to pick one).
@@ -1315,14 +1319,18 @@ namespace http {
 			uint8_t iASize = (!ipnetwork.bIsIPv6) ? 4 : 16;
 			int ii;
 
-			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] Adding IPv%s network (%s) to list of trusted networks.", GetPort().c_str(), (ipnetwork.bIsIPv6 ? "6" : "4"), network.c_str());
+			const std::string logName = SanitizeForLog(network);
+			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] Adding IPv%s network (%s) to list of trusted networks.", GetPort().c_str(), (ipnetwork.bIsIPv6 ? "6" : "4"), logName.c_str());
+			const auto refuse = [&](const char *reason) {
+				if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] Trusted network (%s) is ignored: %s", GetPort().c_str(), logName.c_str(), reason);
+			};
 
 			if (network.find('*') != std::string::npos)
 			{
 				std::vector<std::string> results;
 				utils::split_string(network, (!ipnetwork.bIsIPv6) ? "." : ":" , results);
-				if (results.size() < 2)
-					return;
+				if ((results.size() < 2) || (results.size() > (ipnetwork.bIsIPv6 ? 8U : 4U)))
+					return refuse("wrong number of parts"); //would not fit in the mask
 
 				uint8_t wPos = 0;
 				int wptr = 0;
@@ -1353,7 +1361,7 @@ namespace http {
 				}
 				
 				if (inet_pton((!ipnetwork.bIsIPv6) ? AF_INET : AF_INET6, szNetwork.c_str(), &ipnetwork.Network) != 1)
-					return; //invalid address
+					return refuse("invalid address");
 
 				//Apply mask to network address
 				for (ii = 0; ii < iASize; ii++)
@@ -1367,23 +1375,17 @@ namespace http {
 					std::string szNetwork = network.substr(0, pos);
 					std::string szMask = network.substr(pos + 1);
 					if (szNetwork.empty() || szMask.empty())
-						return;
+						return refuse("address or prefix length missing");
 
 					if (inet_pton((!ipnetwork.bIsIPv6) ? AF_INET : AF_INET6, szNetwork.c_str(), &ipnetwork.Network) != 1)
-						return; //invalid address
+						return refuse("invalid address");
 
-					uint8_t iBitcount = std::stoi(szMask);
+					int iBitcount = 0;
+					if (!utils::parse_small_number(utils::trim_whitespace(szMask), ipnetwork.bIsIPv6 ? 128 : 32, iBitcount))
+						return refuse("invalid prefix length");
 
-					if (!ipnetwork.bIsIPv6)
-					{
-						if (iBitcount > 32)
-							return;
-					}
-					else if (iBitcount > 128)
-						return;
-
-					uint8_t tot_c_bytes = iBitcount / 8;
-					uint8_t tot_r_bits = iBitcount % 8;
+					uint8_t tot_c_bytes = static_cast<uint8_t>(iBitcount / 8);
+					uint8_t tot_r_bits = static_cast<uint8_t>(iBitcount % 8);
 
 					memset((void*)&ipnetwork.Mask, 0xFF, tot_c_bytes);
 					if (tot_r_bits)
@@ -1417,13 +1419,13 @@ namespace http {
 						else
 						{
 							freeaddrinfo(addr);
-							return;
+							return refuse("unsupported address family");
 						}
 						memcpy(&ipnetwork.Network, pAddress, iASize);
 						freeaddrinfo(addr);
 					}
 					else if (inet_pton((!ipnetwork.bIsIPv6) ? AF_INET : AF_INET6, network.c_str(), &ipnetwork.Network) != 1)
-						return; //invalid address
+						return refuse("invalid address or unknown host name");
 
 					memset((void*)&ipnetwork.Mask, 0xFF, iASize);
 					ipnetwork.ip_string = network;
@@ -2275,7 +2277,7 @@ namespace http {
 				ah->method = "BASIC";
 				ah->user = decoded.substr(0, npos);
 				ah->response = decoded.substr(npos + 1);
-				if (m_logger) m_logger->Debug(DebugCategory::Auth, "[Basic] Found a Basic Auth Header (%s)", ah->user.c_str());
+				if (m_logger) m_logger->Debug(DebugCategory::Auth, "[Basic] Found a Basic Auth Header");
 				return 1;
 			}
 			// Bearer Auth header
@@ -2549,7 +2551,7 @@ namespace http {
 				ah->method = "Bearer";
 				ah->user = "";				// No clue how to deduce the user from the Bearer token provided
 				ah->response = sToken; // Let's provide the found token as the 'password'
-				if (m_logger) m_logger->Debug(DebugCategory::Auth, "[Bearer] Found a Token (%s)", sToken.c_str());
+				if (m_logger) m_logger->Debug(DebugCategory::Auth, "[Bearer] Found a Token");
 				return 1;
 			}
 			return 0;
@@ -2685,7 +2687,7 @@ namespace http {
 				return {};
 			}
 
-			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] generate new session id token (%s)", myWebem->GetPort().c_str(), sessionId.c_str());
+			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] generate new session id token (%s)", myWebem->GetPort().c_str(), SessionIdForLog(sessionId).c_str());
 
 			return sessionId;
 		}
@@ -2700,7 +2702,7 @@ namespace http {
 				return {};
 			}
 
-			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] generate new authentication token (%s) for user (%s)", myWebem->GetPort().c_str(), authToken.c_str(), session.username.c_str());
+			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] generate new authentication token for user (%s)", myWebem->GetPort().c_str(), session.username.c_str());
 
 			session_store_impl_ptr sstore = myWebem->GetSessionStore();
 			if (sstore != nullptr)
@@ -2766,31 +2768,30 @@ namespace http {
 			const char* cookie_header = request::get_req_header(&req, "Cookie");
 			if (cookie_header != nullptr)
 			{
-				// Parse session id and its expiration date
-				const std::string cookiePrefix = myWebem->m_session_cookie_name + "=";
-				const size_t cookiePrefixLen = cookiePrefix.size();
-				std::string scookie = cookie_header;
-				size_t fpos = scookie.find(cookiePrefix);
-				if (fpos != std::string::npos)
+				// Parse session id and its expiration date. The whole name has to match:
+				// the cookies of other servers on this host arrive here too.
+				const std::string& cookieName = myWebem->m_session_cookie_name;
+				const std::string scookies = cookie_header;
+				for (size_t pos = 0; !bCookie && (pos < scookies.size());)
 				{
-					scookie = scookie.substr(fpos);
-					fpos = 0;
-					size_t epos = scookie.find(';');	// Check if there are more cookies in this Header (and ignore those)
-					if (epos != std::string::npos)
-					{
-						scookie = scookie.substr(0, epos);
-					}
-					size_t upos = scookie.find('_', fpos);
-					size_t ppos = scookie.find('.', upos);
-					if ((fpos != std::string::npos) && (upos != std::string::npos) && (ppos != std::string::npos))
-					{
-						sSID = scookie.substr(fpos + cookiePrefixLen, upos - fpos - cookiePrefixLen);
-						sAuthToken = scookie.substr(upos + 1, ppos - upos - 1);
-						szTime = scookie.substr(ppos + 1);
+					const size_t epos = std::min(scookies.find(';', pos), scookies.size());
+					const size_t start = std::min(scookies.find_first_not_of(" \t", pos), epos);
+					const std::string scookie = scookies.substr(start, epos - start);
+					pos = epos + 1;
 
-						bCookie = true;
-						if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] Found cookie (%s) with expiration time (%s)", myWebem->GetPort().c_str(), sSID.c_str(), szTime.c_str());
-					}
+					const size_t eqpos = scookie.find('=');
+					if ((eqpos == std::string::npos) || (scookie.compare(0, eqpos, cookieName) != 0))
+						continue;
+					const size_t upos = scookie.find('_', eqpos + 1);
+					const size_t ppos = (upos != std::string::npos) ? scookie.find('.', upos) : std::string::npos;
+					if (ppos == std::string::npos)
+						continue;
+					sSID = scookie.substr(eqpos + 1, upos - eqpos - 1);
+					sAuthToken = scookie.substr(upos + 1, ppos - upos - 1);
+					szTime = scookie.substr(ppos + 1);
+
+					bCookie = true;
+					if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] Found cookie (%s) with expiration time (%s)", myWebem->GetPort().c_str(), SessionIdForLog(sSID).c_str(), SanitizeForLog(szTime).c_str());
 				}
 			}
 			return bCookie;
@@ -2952,8 +2953,16 @@ namespace http {
 					}
 					if (!originAllowed)
 					{
-						if (m_logger) m_logger->Log(LogLevel::Status, "[web:%s] Rejected WebSocket upgrade: Origin '%s' is not allowed for a %s session", myWebem->GetPort().c_str(), origin.c_str(),
-									    session.istrustednetwork ? "trusted-network" : "cookie-less");
+						if (m_logger)
+						{
+							// A page that keeps trying would fill the log: one line per address per interval
+							const std::string sOrigin = SanitizeForLog(origin);
+							const char *szSession = session.istrustednetwork ? "trusted-network" : "cookie-less";
+							if (myWebem->myServer->should_log_client_error(session.remote_host))
+								m_logger->Log(LogLevel::Status, "[web:%s] Rejected WebSocket upgrade: Origin '%s' is not allowed for a %s session", myWebem->GetPort().c_str(), sOrigin.c_str(), szSession);
+							else
+								m_logger->Debug(DebugCategory::WebServer, "[web:%s] Rejected WebSocket upgrade: Origin '%s' is not allowed for a %s session", myWebem->GetPort().c_str(), sOrigin.c_str(), szSession);
+						}
 						rep = reply::stock_reply(reply::forbidden);
 						return true;
 					}
@@ -3132,6 +3141,11 @@ namespace http {
 
 		bool cWebemRequestHandler::identify_client(const request &req, WebEmSession &session, std::string &originHost, bool &bTrustedNetworkAllowed)
 		{
+			session.remote_host = req.host_remote_address;
+			session.remote_port = req.host_remote_port;
+			session.local_host = req.host_local_address;
+			session.local_port = req.host_local_port;
+
 			std::string realHost;
 			bool bHaveProxyHeaders = false;
 			originHost.clear();
@@ -3180,10 +3194,6 @@ namespace http {
 			// The same judgement handle_request makes before it runs an action,
 			// taken here before anything of the body is written
 			WebEmSession session;
-			session.remote_host = req.host_remote_address;
-			session.remote_port = req.host_remote_port;
-			session.local_host = req.host_local_address;
-			session.local_port = req.host_local_port;
 			std::string originHost;
 			bool bTrustedNetworkAllowed = true;
 			if (!identify_client(req, session, originHost, bTrustedNetworkAllowed))
@@ -3286,9 +3296,9 @@ namespace http {
 							}
 							else
 							{	// Clear the session as we could be in a Trusted Network BUT have invalid Basic Auth
-								// The typed name can hold anything, CR/LF included. With a
-								// result hook the application logs (and throttles) it.
-								if (m_logger && !myWebem->m_settings.login_attempt_result) m_logger->Log(LogLevel::Error, "Failed login attempt from %s for user '%s' (API)", session.remote_host.c_str(), SanitizeForLog(typedUser).c_str());
+								// Without the typed name: people type their password there by
+								// mistake. With a result hook the application logs (and throttles) it.
+								if (m_logger && !myWebem->m_settings.login_attempt_result) m_logger->Log(LogLevel::Error, "Failed login attempt from %s (API)", session.remote_host.c_str());
 								session.username = "";
 								session.rights = URIGHTS_NONE;
 								return false;
@@ -3329,14 +3339,18 @@ namespace http {
 					if (expired)
 					{
 						//expired session, remove session
-						if (haveOldSession)
+						if (haveOldSession && IsAuthTokenValid(sSID, sAuthToken))
 						{
-							// session exists (delete it from memory and database)
+							// session exists and is the client's own (delete it from memory and database)
 							myWebem->RemoveSession(sSID);
 							removeAuthToken(sSID);
 						}
-						return false;
+						// As without a cookie: a login gets a new session, and the
+						// trust of the address does not depend on it
+						session.isnew = true;
+						return session.istrustednetwork;
 					}
+					const WebEmSession identity = session;
 					if (haveOldSession)
 					{
 						// session already exists
@@ -3345,21 +3359,28 @@ namespace http {
 					}
 					else
 					{
-						// Session does not exists
+						// Not in memory, as after a restart: the stored session decides
+						// on the user, not the trust of the address.
 						session.id = sSID;
+						session.username.clear();
+						session.rights = URIGHTS_NONE;
+						session.istrustednetwork = false;
 					}
 					session.auth_token = sAuthToken;
 					// Check authen_token and restore session
-					if (checkAuthToken(session))
+					if (checkAuthToken(session, identity.remote_host))
 					{
 						// user is authenticated
 						session.cookieauthenticated = true;
 						return true;
 					}
+					// Nothing of the session the cookie names may be left: its id,
+					// user and rights belong to somebody who did not send this request.
+					session = identity;
 				}
 			}
-			else	// No session cookie found
-				session.isnew = true;
+			// No session cookie, or one that is not valid: a login gets a new session
+			session.isnew = true;
 
 			// A stored session copied in above must not carry the flag over
 			session.cookieauthenticated = false;
@@ -3372,36 +3393,43 @@ namespace http {
 		/**
 		 * Check authentication token if exists and restore the user session if necessary
 		 */
-		bool cWebemRequestHandler::checkAuthToken(WebEmSession & session)
+		bool cWebemRequestHandler::checkAuthToken(WebEmSession & session, const std::string & remote_host)
 		{
 			session_store_impl_ptr sstore = myWebem->GetSessionStore();
 			if (sstore == nullptr)
 			{
 				// Fail closed: without a session store we cannot verify the token,
 				// so the request must NOT be treated as authenticated.
-				if (m_logger) m_logger->Log(LogLevel::Error, "CheckAuthToken(%s_%s) : no store defined, rejecting", session.id.c_str(), session.auth_token.c_str());
+				if (m_logger) m_logger->Log(LogLevel::Error, "CheckAuthToken(%s) : no store defined, rejecting", SessionIdForLog(session.id).c_str());
 				return false;
 			}
 
 			if (session.id.empty() || session.auth_token.empty())
 			{
-				if (m_logger) m_logger->Log(LogLevel::Error, "CheckAuthToken(%s_%s) : session id or auth token is empty", session.id.c_str(), session.auth_token.c_str());
+				if (m_logger) m_logger->Log(LogLevel::Error, "CheckAuthToken(%s) : session id or auth token is empty", SessionIdForLog(session.id).c_str());
 				return false;
 			}
 			WebEmStoredSession storedSession = sstore->GetSession(session.id);
 			if (storedSession.id.empty())
 			{
-				if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] CheckAuthToken(%s_%s) : session id not found", myWebem->GetPort().c_str(), session.id.c_str(), session.auth_token.c_str());
+				if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] CheckAuthToken(%s) : session id not found", myWebem->GetPort().c_str(), SessionIdForLog(session.id).c_str());
 				return false;
 			}
 			if (!utils::ConstantTimeEquals(storedSession.auth_token, utils::GenerateSHA256Hash(session.auth_token)))
 			{
-				if (m_logger) m_logger->Log(LogLevel::Error, "CheckAuthToken(%s_%s) : auth token mismatch", session.id.c_str(), session.auth_token.c_str());
-				removeAuthToken(session.id);
+				// The session stays: only its owner may end it. The client can go on
+				// sending this cookie, so one line per address per interval.
+				if (m_logger)
+				{
+					if (myWebem->myServer->should_log_client_error(remote_host))
+						m_logger->Log(LogLevel::Error, "CheckAuthToken(%s) : auth token mismatch (remote address: %s)", SessionIdForLog(session.id).c_str(), remote_host.c_str());
+					else
+						m_logger->Debug(DebugCategory::Auth, "CheckAuthToken(%s) : auth token mismatch (remote address: %s)", SessionIdForLog(session.id).c_str(), remote_host.c_str());
+				}
 				return false;
 			}
 
-			if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] CheckAuthToken(%s_%s_%s) : Session found & Token authenticated", myWebem->GetPort().c_str(), session.id.c_str(), session.auth_token.c_str(), session.username.c_str());
+			if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] CheckAuthToken(%s_%s) : Session found & Token authenticated", myWebem->GetPort().c_str(), SessionIdForLog(session.id).c_str(), session.username.c_str());
 
 			if (session.username.empty())
 			{
@@ -3430,7 +3458,7 @@ namespace http {
 
 				if (!userExists || sessionExpires)
 				{
-					if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] CheckAuthToken(%s_%s) : cannot restore session, user not found or session expired (%d)", myWebem->GetPort().c_str(), session.id.c_str(), session.auth_token.c_str(), sessionExpires);
+					if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] CheckAuthToken(%s) : cannot restore session, user not found or session expired (%d)", myWebem->GetPort().c_str(), SessionIdForLog(session.id).c_str(), sessionExpires);
 					removeAuthToken(session.id);
 					return false;
 				}
@@ -3438,12 +3466,21 @@ namespace http {
 				WebEmSession existingSession;
 				if (!myWebem->GetSession(session.id, existingSession))
 				{
-					if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] CheckAuthToken(%s_%s_%s) : restore session", myWebem->GetPort().c_str(), session.id.c_str(), session.auth_token.c_str(), session.username.c_str());
+					if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] CheckAuthToken(%s_%s) : restore session", myWebem->GetPort().c_str(), SessionIdForLog(session.id).c_str(), session.username.c_str());
 					myWebem->AddSession(session);
 				}
 			}
 
 			return true;
+		}
+
+		bool cWebemRequestHandler::IsAuthTokenValid(const std::string & sessionId, const std::string & authToken)
+		{
+			session_store_impl_ptr sstore = myWebem->GetSessionStore();
+			if (sstore == nullptr)
+				return false;
+			const WebEmStoredSession storedSession = sstore->GetSession(sessionId);
+			return !storedSession.id.empty() && utils::ConstantTimeEquals(storedSession.auth_token, utils::GenerateSHA256Hash(authToken));
 		}
 
 		void cWebemRequestHandler::removeAuthToken(const std::string & sessionId)
@@ -3464,15 +3501,34 @@ namespace http {
 			return buffer;
 		}
 
+		bool cWebemRequestHandler::may_send_large_body(const request & req)
+		{
+			WebEmSession session;
+			std::string realHost;
+			bool bTrustedNetworkAllowed = true;
+			bool bAuthErr = false;
+			return identify_client(req, session, realHost, bTrustedNetworkAllowed)
+				&& CheckAuthentication(session, req, bAuthErr, bTrustedNetworkAllowed);
+		}
+
+		void cWebemRequestHandler::refuse_large_body(const request & req, reply & rep)
+		{
+			send_authorization_request(req, rep);
+		}
+
 		void cWebemRequestHandler::handle_request(const request& req, reply& rep)
 		{
 			// 0) If extended Webserver debugging is turned on, than log the request details
-			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] Host:%s Uri:%s", myWebem->GetPort().c_str(), req.host_remote_address.c_str(), req.uri.c_str());
+			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] Host:%s Uri:%s", myWebem->GetPort().c_str(), req.host_remote_address.c_str(), utils::mask_query_secrets(req.uri).c_str());
 			if (m_logger) {
 				std::string sHeaders;
 				for (const auto &header : req.headers)
 				{
-					sHeaders += header.name + ": " + header.value + "\n";
+					// The value is as good as a password
+					const bool bSecret = boost::iequals(header.name, "Cookie") || boost::iequals(header.name, "Authorization")
+						|| boost::iequals(header.name, "Proxy-Authorization") || utils::is_secret_name(header.name);
+					// Referer, X-Original-URI and others hold the URI of a request
+					sHeaders += header.name + ": " + (bSecret ? "***" : utils::mask_query_secrets(header.value)) + "\n";
 				}
 				m_logger->Debug(DebugCategory::WebServer, "[web:%s] Request Headers:\n%s", myWebem->GetPort().c_str(), sHeaders.c_str());
 			}
@@ -3494,10 +3550,6 @@ namespace http {
 
 			// Initialize session
 			WebEmSession session;
-			session.remote_host = req.host_remote_address;
-			session.remote_port = req.host_remote_port;
-			session.local_host = req.host_local_address;
-			session.local_port = req.host_local_port;
 
 			rep.status = reply::ok;
 			rep.bIsGZIP = false;
@@ -3514,7 +3566,7 @@ namespace http {
 			if (bUseRealHost)
 				rep.originHost = realHost;
 
-			// 3c) Check if the remote client is known and update the last seen time.
+			// 3b) Check if the remote client is known and update the last seen time.
 			// TrackRemoteClient owns the locking: this cache used to be a process-wide
 			// global with no synchronisation at all, corrupted by an HTTP and an HTTPS
 			// instance (each with its own io thread) doing unsynchronised find/insert
@@ -3610,15 +3662,18 @@ namespace http {
 				if(bUseRealHost)
 					rep.originHost = realHost;
 
-				//Remove session id based on id found before in cookie
-				std::string sSID = session.id;
-				if(!sSID.empty())
+				//Remove the session of the cookie, its id is only set when the token was right
+				if (!session.id.empty())
 				{
-					if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] Logout : remove session %s", myWebem->GetPort().c_str(), sSID.c_str());
-					myWebem->RemoveSession(sSID);
-					removeAuthToken(sSID);
-					send_remove_cookie(rep);
+					if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] Logout : remove session %s", myWebem->GetPort().c_str(), SessionIdForLog(session.id).c_str());
+					myWebem->RemoveSession(session.id);
+					removeAuthToken(session.id);
 				}
+				//The cookie itself is of no use in either case
+				std::string sSID, sAuthToken, szTime;
+				bool expired = false;
+				if (parse_cookie(req, sSID, sAuthToken, szTime, expired))
+					send_remove_cookie(rep);
 				return;
 			}
 
@@ -3699,7 +3754,10 @@ namespace http {
 				// The parse result is not consulted: a body that fails half-way
 				// may still have appended values, so the re-check below always
 				// runs on whatever the dispatcher is about to see.
-				myWebem->ParseRequestBody(requestCopy);
+				const char *pContentType = request::get_req_header(&req, "Content-Type");
+				if (isAuthenticated || myWebem->m_settings.parse_multipart_when_not_signed_in
+					|| (pContentType == nullptr) || (strstr(pContentType, "multipart/form-data") == nullptr))
+					myWebem->ParseRequestBody(requestCopy);
 				if (!isAuthenticated && !CheckAuthByPass(requestCopy))
 				{
 					if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] Whitelisted request names a non-whitelisted command in its body!", myWebem->GetPort().c_str());
@@ -3771,7 +3829,7 @@ namespace http {
 									if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] modified images request to (%s).", uri.c_str(), requestCopy.uri.c_str());
 								}
 							}
-							else if (uri.find("/styles/") == 0)
+							else if ((uri.find("/styles/") == 0) && (uri.size() >= 15))
 							{
 								std::string theme_styles_path = myWebem->m_actTheme + uri.substr(15);
 								if (utils::file_exists((doc_root_ + theme_styles_path).c_str()))

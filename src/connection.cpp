@@ -40,6 +40,15 @@ namespace http {
 			/// short enough that a client that stopped reading is gone quickly.
 			constexpr int kWsCloseGraceSeconds = 5;
 
+			/// How long and how much a client may go on sending after its request
+			/// was refused: without any data, in total, and in bytes (more than the
+			/// largest body that is accepted, so that a file just too large fits).
+			constexpr int kLingerIdleSeconds = 5;
+			constexpr int kLingerTotalSeconds = 30;
+			constexpr std::size_t kLingerMaxBytes = 128u * 1024 * 1024;
+			constexpr std::size_t kLingerChunkBytes = 64 * 1024;
+			static_assert(kLingerMaxBytes > request_parser::kMaxContentLength, "a body just over the limit must fit");
+
 			/// Upper bound for _buf, the connection's receive buffer.
 			///
 			/// A default-constructed boost::asio::streambuf has max_size() ==
@@ -108,6 +117,7 @@ namespace http {
 			, ws_close_timer_(io_context)
 			, ws_pong_timeout_(settings.ws_pong_timeout)
 			, ws_pong_timer_(io_context)
+			, linger_timer_(io_context)
 			, connection_manager_(manager)
 			, request_handler_(handler)
 			, _buf(std::in_place, compute_buf_max_size(settings))
@@ -130,6 +140,7 @@ namespace http {
 			request_parser_.set_limits(settings.max_request_line_length, settings.max_header_length,
 				settings.max_header_count, settings.max_request_size);
 			request_parser_.set_max_request_body_size(settings.max_request_body_size);
+			install_body_authorization_check(settings.max_unauthenticated_body_size);
 			// Wire the parser's per-request body admission check to
 			// connection_manager's server-wide budget. Captures `this` (safe: the
 			// parser is a member with the same lifetime as the connection it
@@ -184,6 +195,7 @@ namespace http {
 			, ws_close_timer_(io_context)
 			, ws_pong_timeout_(settings.ws_pong_timeout)
 			, ws_pong_timer_(io_context)
+			, linger_timer_(io_context)
 			, connection_manager_(manager)
 			, request_handler_(handler)
 			, _buf(std::in_place, compute_buf_max_size(settings))
@@ -206,6 +218,7 @@ namespace http {
 			request_parser_.set_limits(settings.max_request_line_length, settings.max_header_length,
 				settings.max_header_count, settings.max_request_size);
 			request_parser_.set_max_request_body_size(settings.max_request_body_size);
+			install_body_authorization_check(settings.max_unauthenticated_body_size);
 			// Wire the parser's per-request body admission check to
 			// connection_manager's server-wide budget. Captures `this` (safe: the
 			// parser is a member with the same lifetime as the connection it
@@ -261,6 +274,18 @@ namespace http {
 			return *socket_;
 		}
 #endif
+
+		void connection::install_body_authorization_check(size_t max_unauthenticated_body_size)
+		{
+			if (max_unauthenticated_body_size == 0)
+				return;
+			request_parser_.set_body_authorization_check([this, max_unauthenticated_body_size](const request &req, long content_length) {
+				if (static_cast<size_t>(content_length) <= max_unauthenticated_body_size)
+					return true;
+				set_request_addresses(request_);
+				return request_handler_.may_send_large_body(req);
+			});
+		}
 
 		connection::~connection()
 		{
@@ -395,6 +420,7 @@ namespace http {
 			try {
 				ws_close_timer_.cancel();
 				ws_pong_timer_.cancel();
+				linger_timer_.cancel();
 			}
 			catch (...) {
 			}
@@ -580,7 +606,7 @@ namespace http {
 						host_remote_endpoint_address_.c_str());
 				else
 					m_logger->Debug(DebugCategory::WebServer, "%s -> plain HTTP request on the TLS port, answered %d with %s",
-						host_remote_endpoint_address_.c_str(), res.status, res.location.c_str());
+						host_remote_endpoint_address_.c_str(), res.status, utils::mask_query_secrets(res.location).c_str());
 			}
 			plain_head_.clear();
 			plain_head_.shrink_to_fit();
@@ -674,13 +700,24 @@ namespace http {
 			write_buffer = buf;
 			if (secure_) {
 #ifdef WWW_ENABLE_SSL
-				boost::asio::async_write(*sslsocket_, boost::asio::buffer(write_buffer), [self = shared_from_this()](auto &&err, auto bytes) { self->handle_write(err, bytes); });
+				boost::asio::async_write(*sslsocket_, boost::asio::buffer(write_buffer),
+					[self = shared_from_this()](const boost::system::error_code& err, std::size_t bytes) { return self->note_write_progress(err, bytes); },
+					[self = shared_from_this()](auto &&err, auto bytes) { self->handle_write(err, bytes); });
 #endif
 			}
 			else {
-				boost::asio::async_write(*socket_, boost::asio::buffer(write_buffer), [self = shared_from_this()](auto &&err, auto bytes) { self->handle_write(err, bytes); });
+				boost::asio::async_write(*socket_, boost::asio::buffer(write_buffer),
+					[self = shared_from_this()](const boost::system::error_code& err, std::size_t bytes) { return self->note_write_progress(err, bytes); },
+					[self = shared_from_this()](auto &&err, auto bytes) { self->handle_write(err, bytes); });
 			}
 
+		}
+
+		std::size_t connection::note_write_progress(const boost::system::error_code& error, std::size_t bytes_written)
+		{
+			if (!error && (bytes_written > 0))
+				write_progress_ = true;
+			return boost::asio::transfer_all()(error, bytes_written);
 		}
 
 		/// Queue a frame that was produced before the HTTP 101 response went out.
@@ -1022,15 +1059,27 @@ namespace http {
 			}
 		}
 
+		void connection::remove_download_file()
+		{
+			if (download_remover_ && !download_remover_->remove())
+			{
+				if (m_logger) m_logger->Log(LogLevel::Error, "%s -> unable to delete '%s' after its download",
+							    host_remote_endpoint_address_.c_str(), download_remover_->file_path().c_str());
+			}
+			download_remover_.reset();
+		}
+
 		void connection::finish_send_file()
 		{
-			// Only called from a write completion with no further write issued, so
-			// nothing in flight still refers to the file or the buffer.
+			// Only called with no file write in flight, so nothing still refers to
+			// the file or send_buffer_. After a stop() the write of an earlier answer
+			// can still be in flight: write_buffer has to stay as it is.
 			if (sendfile_.is_open())
 				sendfile_.close();
 			sendfile_.clear();
 			sendfile_remaining_ = 0;
 			send_buffer_.reset();
+			remove_download_file();
 			connection_manager_.stop(shared_from_this());
 		}
 
@@ -1109,29 +1158,59 @@ namespace http {
 			sendfile_remaining_ = head_only ? 0 : static_cast<uint64_t>(total_size);
 			status_ = WAITING_WRITE;
 
-			// The header goes out first; its completion sends the first chunk.
-			write_buffer = rep.header_to_string();
+			// The header goes out first; its completion sends the first chunk. The
+			// answers to earlier requests can still be queued on strand_ or be on
+			// their way out: the file comes after them.
+			file_header_ = rep.header_to_string();
+			answer_pending_ = true;
+			boost::asio::post(strand_, [self = shared_from_this()]() {
+				self->answer_pending_ = false;
+				if (self->stopped_) {
+					self->finish_send_file();
+					return;
+				}
+				bool wait;
+				{
+					std::unique_lock<std::mutex> lock(self->writeMutex);
+					wait = self->write_in_progress;
+					self->file_write_waiting_ = wait;
+				}
+				if (!wait)
+					self->start_file_write();
+			});
+			return true;
+		}
 
+		void connection::start_file_write()
+		{
 			if (secure_) {
 #ifdef WWW_ENABLE_SSL
-				boost::asio::async_write(*sslsocket_, boost::asio::buffer(write_buffer), [self = shared_from_this()](auto &&err, auto bytes) { self->handle_write_file(err, bytes); });
+				boost::asio::async_write(*sslsocket_, boost::asio::buffer(file_header_), [self = shared_from_this()](auto &&err, auto bytes) { self->handle_write_file(err, bytes); });
 #endif
 			}
 			else {
-				boost::asio::async_write(*socket_, boost::asio::buffer(write_buffer), [self = shared_from_this()](auto &&err, auto bytes) { self->handle_write_file(err, bytes); });
+				boost::asio::async_write(*socket_, boost::asio::buffer(file_header_), [self = shared_from_this()](auto &&err, auto bytes) { self->handle_write_file(err, bytes); });
 			}
-			return true;
 		}
 
 		void connection::handle_read(const boost::system::error_code& error, std::size_t bytes_transferred)
 		{
 			read_pending_ = false;
+			// Called by handle_write for the bytes of the next request that came
+			// together with the previous one, no read was done
+			const bool buffered = request_buffered_;
+			request_buffered_ = false;
 			status_ = READING;
 
 			// data read, no need for timeouts (RK, note: race condition)
 			cancel_read_timeout();
 
-			if (!error && bytes_transferred > 0)
+			// The connection ended while this was on its way: a request is not
+			// handled any more, and no timer may be started
+			if (stopped_)
+				return;
+
+			if (!error && (bytes_transferred > 0 || buffered))
 			{
 				// ensure written bytes in the buffer
 				_buf->commit(bytes_transferred);
@@ -1311,18 +1390,21 @@ namespace http {
 								host_remote_endpoint_address_.c_str());
 							reply_ = reply::stock_reply(reply::internal_server_error);
 						}
+						// From here on the connection decides when the file of a download
+						// goes; reply_ itself is overwritten below.
+						download_remover_ = std::move(reply_.download_remover);
 
 						if(m_logger && m_logger->IsAccessLogEnabled())	// Only do this if we are gonna use it, otherwise don't spend the compute power
 						{
 							// Generate webserver logentry
 							std::string wlHost = (reply_.originHost.empty()) ? request_.host_remote_address : reply_.originHost;
 							std::string wlUser = "-";	// Maybe we can fill this sometime? Or maybe not so we don't expose sensitive data?
-							std::string wlReqUri = request_.method + " " + request_.uri + " HTTP/" + std::to_string(request_.http_version_major) + (request_.http_version_minor ? "." + std::to_string(request_.http_version_minor): "");
+							std::string wlReqUri = request_.method + " " + utils::mask_query_secrets(request_.uri) + " HTTP/" + std::to_string(request_.http_version_major) + (request_.http_version_minor ? "." + std::to_string(request_.http_version_minor): "");
 							std::string wlReqRef = "-";
 							if (request_.get_req_header(&request_, "Referer") != nullptr)
 							{
 								std::string shdr = request_.get_req_header(&request_, "Referer");
-								wlReqRef = "\"" + shdr + "\"";
+								wlReqRef = "\"" + utils::mask_query_secrets(shdr) + "\"";
 							}
 							std::string wlBrowser = "-";
 							if (request_.get_req_header(&request_, "User-Agent") != nullptr)
@@ -1477,6 +1559,10 @@ namespace http {
 							// to connection_sse), but clear it anyway so it does not sit
 							// around holding the last request's headers.
 							request_ = request();
+							// Nothing is read, but this timer sends the keepalive comment,
+							// which also finds out that the client is gone.
+							if (!stopped_)
+								reset_read_timeout();
 							return;
 						}
 						else if (reply_.status == reply::download_file) {
@@ -1511,6 +1597,7 @@ namespace http {
 							// internal sentinel that must never reach the wire) and the
 							// ordinary reply-writing path below sends that error.
 						}
+						remove_download_file();
 
 						if (request_.keep_alive && ((reply_.status == reply::ok) || (reply_.status == reply::no_content) || (reply_.status == reply::not_modified))) {
 							// Allows request handler to override the header (but it should not)
@@ -1549,11 +1636,22 @@ namespace http {
 							WriteThenSetConnectionType(reply_.to_string(request_.method), ConnectionType::connection_websocket);
 						}
 						else {
-							MyWrite(reply_.to_string(request_.method));
+							WriteAnswer(reply_.to_string(request_.method));
 						}
 
 						if (keepalive_) {
-							read_more();
+							if ((_buf->size() > 0) && (reply_.status != reply::switching_protocols)) {
+								// The next request (or a part of it) came along with
+								// this one, and the client may wait for its answer
+								// without sending anything more. It is handled when
+								// this answer is out (handle_write), so many requests
+								// in one packet do not put all their answers in memory.
+								request_buffered_ = true;
+								if (!stopped_)
+									reset_read_timeout();
+							}
+							else
+								read_more();
 						}
 						status_ = WAITING_WRITE;
 						// This request's processing is finished; request_ has no further
@@ -1573,7 +1671,6 @@ namespace http {
 						// timer to usefully bound. Harmless no-op on a later request.
 						cancel_initial_request_timeout();
 
-						keepalive_ = false;
 						// Transfer-Encoding is the one rejection that isn't just a malformed
 						// request: chunked decoding is not implemented, so it is a 501 rather
 						// than a 400. Each size limit maps to the status that names the part
@@ -1603,8 +1700,11 @@ namespace http {
 							reject_status = reply::payload_too_large;
 							break;
 						case request_parser::reject_reason::body_budget_exhausted:
-					case request_parser::reject_reason::body_storage_failed:
+						case request_parser::reject_reason::body_storage_failed:
 							reject_status = reply::service_unavailable;
+							break;
+						case request_parser::reject_reason::body_not_authenticated:
+							reject_status = reply::unauthorized;
 							break;
 						case request_parser::reject_reason::bad_request:
 						case request_parser::reject_reason::none:
@@ -1634,12 +1734,22 @@ namespace http {
 									host_remote_endpoint_address_.c_str(), static_cast<int>(reject_status));
 						}
 						reply_ = reply::stock_reply(reject_status);
-						MyWrite(reply_.to_string(request_.method));
-						if (keepalive_) {
-							read_more();
+						if (reject_status == reply::unauthorized)
+						{
+							try
+							{
+								request_handler_.refuse_large_body(request_, reply_);
+							}
+							catch (...)
+							{
+								if (m_logger) m_logger->Log(LogLevel::Error, "%s -> exception refusing request",
+									host_remote_endpoint_address_.c_str());
+								reply_ = reply::stock_reply(reject_status);
+							}
 						}
-						// The connection is being dropped (keepalive_ was just forced
-						// false above), so nothing will parse another request on it, but
+						reply::add_header(&reply_, "Connection", "close");
+						WriteThenLinger(reply_.to_string(request_.method));
+						// The connection is being dropped, so nothing will parse another request on it, but
 						// reset defensively rather than leave a rejected request's partial
 						// state lying around on the connection object.
 						request_parser_.reset();
@@ -1744,10 +1854,20 @@ namespace http {
 				return;
 			}
 
+			const bool start_file = file_write_waiting_;
+			file_write_waiting_ = false;
+
 			// Stop needs to be outside the lock to avoid potential deadlocks.
 			lock.unlock();
 
-			if (error == boost::asio::error::operation_aborted)
+			if (start_file)
+			{
+				if (error)
+					finish_send_file(); // closes and removes the file, stops the connection
+				else
+					start_file_write();
+			}
+			else if (error == boost::asio::error::operation_aborted)
 			{
 				connection_manager_.stop(shared_from_this());
 			}
@@ -1770,6 +1890,12 @@ namespace http {
 				// websocket, so an empty queue here means it is out.
 				FinishWebsocketClose();
 			}
+			else if (stopped_)
+			{
+				// The client closed its side while this answer was written, and the
+				// end of the write was handled after that. A timer started now would
+				// keep this object in memory, outside every connection limit.
+			}
 			else if (keepalive_ || (connection_type == ConnectionType::connection_websocket))
 			{
 				// An open websocket with keepalive_ already cleared: the parser has
@@ -1778,11 +1904,102 @@ namespace http {
 				// that task queues it and the closing branch above finishes the job.
 				status_ = ENDING_WRITE;
 				reset_abandoned_timeout();
+				// The client has the full read timeout for its next request, however
+				// long this answer took to write
+				if ((connection_type == ConnectionType::connection_http) && read_pending_)
+					reset_read_timeout();
+				if (request_buffered_ && !answer_pending_)
+					handle_read(boost::system::error_code(), 0);
+			}
+			else if (answer_pending_)
+			{
+				// This was the previous answer. The request after it, which asked
+				// for the close, has its own answer waiting on strand_.
+				reset_abandoned_timeout();
 			}
 			else
 			{
 				//Everything has been send. Closing connection.
-				connection_manager_.stop(shared_from_this());
+				if (linger_after_write_)
+					start_linger();
+				else
+					connection_manager_.stop(shared_from_this());
+			}
+		}
+
+		void connection::WriteAnswer(const std::string& buf)
+		{
+			answer_pending_ = true;
+			boost::asio::post(strand_, [self = shared_from_this(), buf]() {
+				self->answer_pending_ = false;
+				if (!self->stopped_)
+					self->MyWriteOnStrand(buf);
+			});
+		}
+
+		void connection::WriteThenLinger(const std::string& buf)
+		{
+			boost::asio::post(strand_, [self = shared_from_this(), buf]() {
+				if (self->stopped_)
+					return;
+				// Together with the write: cleared any earlier, the end of a previous
+				// response still being written would close the connection first.
+				self->keepalive_ = false;
+				self->linger_after_write_ = true;
+				self->MyWriteOnStrand(buf);
+			});
+		}
+
+		void connection::start_linger()
+		{
+			if (stopped_)
+				return;
+			status_ = ENDING_WRITE;
+			boost::system::error_code ignored_ec;
+			socket().shutdown(boost::asio::ip::tcp::socket::shutdown_send, ignored_ec);
+			_buf->consume(_buf->size());
+			linger_chunk_.resize(kLingerChunkBytes);
+			linger_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(kLingerTotalSeconds);
+			arm_linger_timer();
+			linger_read();
+		}
+
+		void connection::arm_linger_timer()
+		{
+			linger_timer_.expires_at(std::min(std::chrono::steady_clock::now() + std::chrono::seconds(kLingerIdleSeconds), linger_deadline_));
+			linger_timer_.async_wait([self = shared_from_this()](const boost::system::error_code &err) {
+				if (err || self->stopped_)
+					return;
+				// Already on its way when data arrived and moved the deadline
+				if (self->linger_timer_.expiry() > std::chrono::steady_clock::now())
+					return;
+				self->connection_manager_.stop(self);
+			});
+		}
+
+		void connection::linger_read()
+		{
+			auto on_read = [self = shared_from_this()](const boost::system::error_code &err, std::size_t bytes) {
+				if (self->stopped_)
+					return;
+				self->linger_bytes_ += bytes;
+				if (err || (self->linger_bytes_ > kLingerMaxBytes)) {
+					// eof (the client closed), any error, or enough
+					self->connection_manager_.stop(self);
+					return;
+				}
+				self->arm_linger_timer();
+				self->linger_read();
+			};
+			if (secure_) {
+#ifdef WWW_ENABLE_SSL
+				// The TCP socket below TLS: the data is thrown away, so there is no
+				// need to decrypt it
+				sslsocket_->next_layer().async_read_some(boost::asio::buffer(linger_chunk_), std::move(on_read));
+#endif
+			}
+			else {
+				socket_->async_read_some(boost::asio::buffer(linger_chunk_), std::move(on_read));
 			}
 		}
 
@@ -1919,6 +2136,7 @@ namespace http {
 
 		// schedule read timeout timer
 		void connection::set_read_timeout() {
+			write_progress_ = false;
 			read_timer_.expires_after(std::chrono::seconds(read_timeout_));
 			read_timer_.async_wait([self = shared_from_this()](auto &&err) { self->handle_read_timeout(err); });
 		}
@@ -1961,6 +2179,12 @@ namespace http {
 				// anything; MyWrite() itself now just posts the write onto strand_ and returns.
 				MyWrite(": keepalive\n\n");
 				reset_read_timeout();
+			}
+			else if (!error && write_progress_ && (connection_type == ConnectionType::connection_http)) {
+				// Nothing was read because an answer is still being written, and the
+				// client is taking it: a long answer over a slow line. One that takes
+				// nothing for a whole period ends below.
+				set_read_timeout();
 			}
 			else if (!error)
 			{

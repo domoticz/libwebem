@@ -275,8 +275,63 @@ static void test_make_content_disposition()
           == "attachment; filename=\"caf__ 1.ts\"; filename*=UTF-8''caf%C3%A9%201.ts");
 }
 
+static bool file_there(const char *path)
+{
+    std::ifstream f(path);
+    return f.is_open();
+}
+
+// The file of a download asked to be deleted goes with the last reply that
+// carries it, and is never touched without the option.
+static void test_download_delete_after()
+{
+    const char *path = "response_headers_delete_after.bin";
+    std::ofstream(path) << "x";
+    {
+        reply rep;
+        CHECK(reply::set_download_file(&rep, path, "a.bin", ""));
+        CHECK(!rep.download_remover);
+        CHECK(reply::set_download_file(&rep, path, "a.bin", "", false));
+        CHECK(!rep.download_remover);
+        // Refused: the file stays the caller's
+        CHECK(!reply::set_download_file(&rep, path, "a\r\n.bin", "", true));
+        CHECK(!rep.download_remover);
+    }
+    CHECK(file_there(path));
+    {
+        reply rep;
+        CHECK(reply::set_download_file(&rep, path, "a.bin", "text/plain", true));
+        CHECK(rep.status == reply::download_file);
+        {
+            reply copy = rep;
+        }
+        CHECK(file_there(path));
+        rep = reply::stock_reply(reply::internal_server_error);
+        CHECK(!file_there(path));
+    }
+    std::ofstream(path) << "x";
+    {
+        reply rep;
+        CHECK(reply::set_download_file(&rep, path, "a.bin", "", true));
+        rep.reset();
+        CHECK(!file_there(path));
+    }
+}
+
+static void test_security_headers()
+{
+    reply tls;
+    reply::add_security_headers(&tls, true);
+    CHECK(header_value(tls, "Strict-Transport-Security") == "max-age=31536000; includeSubDomains");
+    reply plain;
+    reply::add_security_headers(&plain, false);
+    CHECK(!header_present(plain, "Strict-Transport-Security"));
+}
+
 int main()
 {
+    test_download_delete_after();
+    test_security_headers();
     test_add_header_rejects_crlf();
     test_add_header_rejects_other_control_chars();
     test_add_header_attachment();

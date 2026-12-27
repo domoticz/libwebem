@@ -18,6 +18,7 @@
 #endif
 
 #include <libwebem/webem_utils.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -273,6 +274,120 @@ bool contains_control_chars(const std::string& s)
     return std::any_of(s.begin(), s.end(), [](unsigned char c) {
         return c < 0x20 || c == 0x7F;
     });
+}
+
+bool is_special_windows_path(const std::string& path)
+{
+    size_t start = 0;
+    while (start <= path.size())
+    {
+        size_t end = path.find_first_of("/\\", start);
+        if (end == std::string::npos)
+            end = path.size();
+        const std::string segment = path.substr(start, end - start);
+        start = end + 1;
+        if (segment.empty())
+            continue;
+        if ((segment.find(':') != std::string::npos) || (segment.back() == '.') || (segment.back() == ' '))
+            return true;
+
+        // The device name is what precedes the first dot, blanks before it ignored
+        std::string base = segment.substr(0, segment.find('.'));
+        base.erase(base.find_last_not_of(' ') + 1);
+        str_upper(base);
+        if ((base == "CON") || (base == "PRN") || (base == "AUX") || (base == "NUL")
+            || (base == "CONIN$") || (base == "CONOUT$"))
+            return true;
+        if ((base.compare(0, 3, "COM") == 0) || (base.compare(0, 3, "LPT") == 0))
+        {
+            // Windows also takes the superscript digits one to three, here as
+            // UTF-8 or as a single code page byte
+            const std::string port = base.substr(3);
+            if ((port.size() == 1) && (port[0] >= '1') && (port[0] <= '9'))
+                return true;
+            for (const char* superscript : { "\xC2\xB9", "\xC2\xB2", "\xC2\xB3" })
+                if ((port == superscript) || (port == superscript + 1))
+                    return true;
+        }
+    }
+    return false;
+}
+
+bool is_secret_name(const std::string& name)
+{
+    static const char* const parts[] = { "user", "pass", "pwd", "token", "session", "secret", "auth", "key",
+        "credential", "signature", "jwt", "login", "mail", "verifier" };
+    static const char* const names[] = { "sid", "code", "seccode", "pin", "otp" };
+
+    std::string lower(name);
+    for (char& c : lower)
+    {
+        if ((c >= 'A') && (c <= 'Z'))
+            c = static_cast<char>(c - 'A' + 'a');
+    }
+    for (const char* part : parts)
+    {
+        if (lower.find(part) != std::string::npos)
+            return true;
+    }
+    for (const char* whole : names)
+    {
+        if (lower == whole)
+            return true;
+    }
+    return false;
+}
+
+std::string mask_query_secrets(const std::string& uri)
+{
+    const auto hex = [](char c) {
+        return ((c >= '0') && (c <= '9')) ? c - '0' : ((c >= 'a') && (c <= 'f')) ? c - 'a' + 10
+            : ((c >= 'A') && (c <= 'F')) ? c - 'A' + 10 : -1;
+    };
+
+    std::string out;
+    out.reserve(uri.size());
+    std::string name; // decoded, since the last character that can start a parameter
+    size_t pos = 0;
+    while (pos < uri.size())
+    {
+        // Decoding first also finds a URL that is itself the value of a parameter
+        char c = uri[pos];
+        size_t len = 1;
+        if ((c == '%') && (pos + 2 < uri.size()) && (hex(uri[pos + 1]) >= 0) && (hex(uri[pos + 2]) >= 0))
+        {
+            c = static_cast<char>(hex(uri[pos + 1]) * 16 + hex(uri[pos + 2]));
+            len = 3;
+        }
+        out.append(uri, pos, len);
+        pos += len;
+        if ((c == '?') || (c == '&') || (c == ';') || (c == '#'))
+            name.clear();
+        else if (c != '=')
+            name += c;
+        else
+        {
+            if (is_secret_name(name))
+            {
+                // Up to a plain '&': any other character can be part of the value
+                out += "***";
+                pos = std::min(uri.find('&', pos), uri.size());
+            }
+            name.clear();
+        }
+    }
+    return out;
+}
+
+bool parse_small_number(const std::string& text, int max_value, int& value)
+{
+    if (text.empty() || (text.size() > 3) || (text.find_first_not_of("0123456789") != std::string::npos))
+        return false;
+    const int number = std::stoi(text);
+    if (number > max_value)
+        return false;
+    value = number;
+    return true;
 }
 
 bool header_has_token(const std::string& value, const std::string& token)

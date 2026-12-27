@@ -174,8 +174,18 @@ namespace http {
 			/// ends the transfer once every byte is out or anything failed (a read
 			/// error, a write error, the client going away).
 			void handle_write_file(const boost::system::error_code& e, size_t bytes_transferred);
+			/// Write the header of the file transfer (file_header_), which starts
+			/// it. Only when no other write is in flight. Strand/io thread only.
+			void start_file_write();
 			/// Close the file, free the chunk buffer and stop the connection.
 			void finish_send_file();
+			/// Delete the file of a download reply that asked for it. The file has
+			/// to be closed: Windows does not delete an open one.
+			void remove_download_file();
+			/// The file to delete when the transfer is over. Declared before
+			/// sendfile_, so that a connection destroyed halfway closes the file
+			/// before it is deleted.
+			std::shared_ptr<download_file_remover> download_remover_;
 			std::ifstream sendfile_;
 			/// Bytes of the file still to send. Fixed at the file size when it was
 			/// opened, so a file that is still growing is sent up to that size.
@@ -315,6 +325,24 @@ namespace http {
 			/// Deadline for the pong to the last ping; armed only when
 			/// ws_pong_timeout_ > 0.
 			boost::asio::steady_timer ws_pong_timer_;
+
+			/// A request was refused, maybe with its body still on the way: once the
+			/// answer is out, linger instead of closing. io thread only.
+			bool linger_after_write_{ false };
+			/// Next moment to give up on a lingering client: a short time after the
+			/// last data, never later than linger_deadline_.
+			boost::asio::steady_timer linger_timer_;
+			std::chrono::steady_clock::time_point linger_deadline_;
+			size_t linger_bytes_{ 0 };
+			std::vector<char> linger_chunk_;
+			/// Write the answer to a refused request and end the connection.
+			void WriteThenLinger(const std::string& buf);
+			/// Closing a socket with unread data resets it, which destroys an answer
+			/// the client has not read yet. So shut down only the sending side, then
+			/// read and discard until the client closes, for a limited time and size.
+			void start_linger();
+			void linger_read();
+			void arm_linger_timer();
 			/// A ping is out and no pong has come back yet. io thread only.
 			bool ws_pong_pending_{ false };
 			/// A close was asked for (only the first counts), or the connection was
@@ -348,6 +376,9 @@ namespace http {
 			/// that happens (stop()), so a client that disconnects mid-body cannot
 			/// leak its reservation for the life of the process.
 			size_t body_bytes_reserved_{ 0 };
+			/// Have the parser refuse a body above max_unauthenticated_body_size
+			/// from a client that is not signed in.
+			void install_body_authorization_check(size_t max_unauthenticated_body_size);
 
 			/// The request currently being parsed (or most recently completed) on
 			/// this connection. A member rather than a handle_read local so that a
@@ -359,6 +390,27 @@ namespace http {
 
 			/// our write buffer
 			std::string write_buffer;
+
+			/// Header of a file transfer. Not write_buffer: that one can still be
+			/// in use by the answer to the previous request.
+			std::string file_header_;
+			/// A file transfer waits for the answers before it to be written.
+			bool file_write_waiting_{ false };
+			/// The answer to a request is made, but its strand task has not queued
+			/// it yet: handle_write must not close the connection. io thread only.
+			bool answer_pending_{ false };
+			/// _buf holds (a part of) the next request, which is handled when the
+			/// answer to this one is out. No read is pending then. io thread only.
+			bool request_buffered_{ false };
+			/// The socket took data of an answer since the read timer was started.
+			/// io thread only.
+			bool write_progress_{ false };
+			/// Completion condition of the writes of an answer: writes everything and
+			/// notes the progress, so the read timeout can tell a slow client from
+			/// one that does not read.
+			std::size_t note_write_progress(const boost::system::error_code& error, std::size_t bytes_written);
+			/// Write the answer to a request; sets and clears answer_pending_.
+			void WriteAnswer(const std::string& buf);
 
 			/// The buffer that we receive data in. Constructed with an explicit
 			/// maximum size (see connection.cpp) so a client that ignores every

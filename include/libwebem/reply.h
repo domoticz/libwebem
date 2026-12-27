@@ -11,6 +11,7 @@
 #ifndef HTTP_REPLY_H
 #define HTTP_REPLY_H
 
+#include <memory>
 #include <string>
 #include <vector>
 #include <iterator>
@@ -20,6 +21,27 @@
 
 namespace http {
 namespace server {
+
+/// Deletes a file from disk when it is destroyed. A download reply that has to
+/// remove its file afterwards carries one, see reply::set_download_file().
+class download_file_remover
+{
+public:
+  explicit download_file_remover(const std::string &file_path) : file_path_(file_path) {}
+  ~download_file_remover() { remove(); }
+  download_file_remover(const download_file_remover&) = delete;
+  download_file_remover& operator=(const download_file_remover&) = delete;
+
+  /// Deletes the file now instead. Returns false when it is there but could not
+  /// be deleted; it is not tried again.
+  bool remove();
+
+  const std::string &file_path() const { return file_path_; }
+
+private:
+  std::string file_path_;
+  bool done_{ false };
+};
 
 /// A reply to be sent to a client.
 struct reply
@@ -76,6 +98,9 @@ struct reply
   /// Content-Type for the body. When empty it is derived from the extension of
   /// download_path, and no Content-Type is sent for an unknown extension.
   std::string download_content_type;
+  /// Set when the file has to be deleted once the connection is done with it.
+  /// Shared by the copies of a reply: the last one that goes deletes the file.
+  std::shared_ptr<download_file_remover> download_remover;
 
   /// Populated by cWebemRequestHandler when the reply is a WebSocket upgrade (status==switching_protocols).
   /// Carries the fully-authenticated session so connection.cpp can pass it directly to the
@@ -111,6 +136,15 @@ struct reply
   /// empty, or if any argument contains a control character.
   static bool set_download_file(reply* rep, const std::string& file_path, const std::string& attachment);
   static bool set_download_file(reply* rep, const std::string& file_path, const std::string& attachment, const std::string& content_type);
+  /// As above, and with delete_after true the file at file_path is deleted from
+  /// disk when the connection is done with it, however that ends: after the last
+  /// byte, when the client goes away halfway, for a HEAD request, when the file
+  /// cannot be opened, when the reply is replaced by another one, and at the
+  /// latest when the server is destroyed. Each request needs a file (name) of its
+  /// own: one that is shared would be deleted under the other download.
+  /// content_type may be empty. When this returns false the file is not deleted
+  /// and stays the caller's.
+  static bool set_download_file(reply* rep, const std::string& file_path, const std::string& attachment, const std::string& content_type, bool delete_after);
   /// Builds the Content-Disposition value for a download named attachment:
   /// attachment; filename="<name>", with '"' and '\' and every non-ASCII byte
   /// replaced by '_' inside the quotes. When the name contains non-ASCII bytes

@@ -58,6 +58,14 @@ public:
   /// disk? Must only agree for a caller who is allowed to make the request.
   virtual bool accept_body_file(const request &/*req*/) { return false; }
 
+  /// Whether the sender of req, of which only the head has been received, is
+  /// signed in and may send a body larger than
+  /// server_settings::max_unauthenticated_body_size.
+  virtual bool may_send_large_body(const request& /*req*/) { return true; }
+
+  /// Make the answer to a request that may_send_large_body refused.
+  virtual void refuse_large_body(const request& req, reply& rep);
+
   /// Perform URL-decoding on a string. Returns false if the encoding was
   /// invalid.
   static bool url_decode(const std::string& in, std::string& out);

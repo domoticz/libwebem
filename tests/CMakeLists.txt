@@ -168,7 +168,7 @@ if(Python3_Interpreter_FOUND)
     webem_add_python_test(test_ws_close                  test_ws_close.py                  test_ws_close_server)
     webem_add_python_test(test_uploads                   test_uploads.py                   test_uploads_server)
 else()
-    message(STATUS "webem tests: Python 3 interpreter not found -- the 12 Python-driven "
+    message(STATUS "webem tests: Python 3 interpreter not found -- the Python-driven "
                     "integration tests (test_connection_limits, test_proxy_trust, "
                     "test_accept_resilience, test_auth_hardening, test_auth_bypass, test_download_leak, "
                     "test_cors, test_ws_write_race, test_dns_rebinding, "
@@ -241,4 +241,17 @@ if(WEBEM_ENABLE_SSL AND Python3_Interpreter_FOUND)
 elseif(NOT WEBEM_ENABLE_SSL)
     message(STATUS "webem tests: WEBEM_ENABLE_SSL is OFF -- test_tls_handshake_timeout "
                     "will not be registered with ctest.")
+endif()
+
+# The answer to a request that is refused while its body is still on the way must
+# reach the client. Over TLS too when there is a certificate (see above).
+if(Python3_Interpreter_FOUND)
+    set(_webem_refused_body_args)
+    if(WEBEM_ENABLE_SSL AND WEBEM_OPENSSL_EXECUTABLE)
+        set(_webem_refused_body_args ${_webem_tls_cert} ${_webem_tls_key})
+    endif()
+    add_test(NAME test_refused_body
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_refused_body.py
+                $<TARGET_FILE:test_auth_bypass_server> ${_webem_refused_body_args})
+    set_tests_properties(test_refused_body PROPERTIES TIMEOUT 300)
 endif()
