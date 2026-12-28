@@ -399,7 +399,8 @@ boost::tribool request_parser::consume(request& req, const char* &pInput, const 
 				  // could ever buffer; this is what a deployment actually wants to run
 				  // with day to day, generous enough for a legitimate upload but far
 				  // below that worst case.
-				  if (max_request_body_size_ && cl_parsed > (std::max)(static_cast<long>(max_request_body_size_), file_limit))
+				  // Compared as size_t: a very large setting does not fit in a long
+				  if (max_request_body_size_ && static_cast<size_t>(cl_parsed) > (std::max)(max_request_body_size_, static_cast<size_t>(file_limit)))
 				  {
 					  reject_reason_ = reject_reason::body_too_large;
 					  return false; // Request rejected - body too large for the configured per-request cap

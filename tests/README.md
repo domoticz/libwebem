@@ -60,7 +60,7 @@ itself only checks the process exit code, not the count:
 | Suite | Checks |
 |---|---|
 | `webem_tests` | 561 |
-| `webem_test_http_framing` | 213 |
+| `webem_test_http_framing` | 217 |
 | `webem_test_session_lifetime` | 54 |
 | `webem_test_hash_and_reply` | 26 |
 | `webem_test_response_headers` | 65 |

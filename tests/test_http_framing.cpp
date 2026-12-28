@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -342,6 +343,26 @@ static void test_configurable_body_size_cap_rejected()
     // is told its headers are too large after uploading an oversized file has
     // no way to act on that.
     CHECK(parser.last_reject_reason() == request_parser::reject_reason::body_too_large);
+}
+
+// A setting that does not fit in a long means no limit below the fixed one, it
+// does not refuse every request with a body.
+static void test_very_large_body_size_cap_accepts_a_body()
+{
+    for (const size_t limit : { (std::numeric_limits<size_t>::max)(), static_cast<size_t>((std::numeric_limits<long>::max)()) + 1 })
+    {
+        std::string raw = "POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
+        const char *pos = raw.data();
+        const char *end = raw.data() + raw.size();
+
+        request_parser parser;
+        parser.set_max_request_body_size(limit);
+        request req;
+        boost::tribool r;
+        boost::tie(r, boost::tuples::ignore) = parser.parse(req, pos, end);
+        CHECK(bool(r) == true);
+        CHECK(req.content == "hello");
+    }
 }
 
 // A length that does not fit in a long is clamped by strtol; with the largest
@@ -891,6 +912,7 @@ int main()
     test_empty_lines_before_request_skipped();
     test_leading_whitespace_before_any_header_rejected();
     test_configurable_body_size_cap_rejected();
+    test_very_large_body_size_cap_accepts_a_body();
     test_length_out_of_range_rejected();
     test_configurable_body_size_cap_accepts_at_limit();
     test_seventy_five_megabyte_upload_accepted_on_defaults();
