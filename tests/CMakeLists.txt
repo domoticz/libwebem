@@ -253,6 +253,17 @@ elseif(NOT WEBEM_ENABLE_SSL)
                     "will not be registered with ctest.")
 endif()
 
+# These measure how much memory the server keeps. AddressSanitizer holds on to
+# 256 MB of freed memory by default, which looks like a leak to them.
+if(WEBEM_ENABLE_ASAN)
+    foreach(_webem_memory_test test_download_leak test_uploads test_download_leak_tls test_uploads_tls)
+        if(TEST ${_webem_memory_test})
+            set_property(TEST ${_webem_memory_test} APPEND PROPERTY
+                ENVIRONMENT "ASAN_OPTIONS=quarantine_size_mb=1:thread_local_quarantine_size_kb=64")
+        endif()
+    endforeach()
+endif()
+
 # The answer to a request that is refused while its body is still on the way must
 # reach the client. Over TLS too when there is a certificate (see above).
 if(Python3_Interpreter_FOUND)
