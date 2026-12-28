@@ -17,6 +17,8 @@
 //
 // Prints "READY <port>" once listening.
 //
+#include "tls_from_environment.h"
+
 #include <libwebem/cWebem.h>
 
 #include <cinttypes>
@@ -72,7 +74,8 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
-	server_settings settings;
+	const auto pSettings = settings_from_environment();
+	server_settings &settings = *pSettings;
 	settings.listening_address = "127.0.0.1";
 	settings.listening_port = argv[1];
 	settings.server_name = "libwebem-uploads-test/1.0";

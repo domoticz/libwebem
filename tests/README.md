@@ -49,8 +49,8 @@ All unit-test and Python-driven suites are registered with `add_test`, so `ctest
 the one command that runs the whole thing — nobody needs to know which server binary pairs
 with which Python driver. Python-driven tests are skipped at configure time (with a
 `message(STATUS ...)` explaining why, not a hard failure) if no Python 3 interpreter is
-found; `test_tls_handshake_timeout` and `test_https_redirect` are additionally skipped if no `openssl` executable is
-found, or if `WEBEM_ENABLE_SSL` is off.
+found; `test_tls_handshake_timeout`, `test_https_redirect`, `test_uploads_tls` and `test_download_leak_tls` are
+additionally skipped if no `openssl` executable is found, or if `WEBEM_ENABLE_SSL` is off.
 
 Expected check counts as of this suite — every unit binary and Python driver prints
 `N checks, M failure(s)` on exit, so a drop in any of these numbers (with `ctest` still
@@ -74,6 +74,8 @@ itself only checks the process exit code, not the count:
 | `test_refused_body.py` | 46 |
 | `test_download_leak.py` | 57 |
 | `test_uploads.py` | 39 |
+| `test_download_leak.py` over TLS (`test_download_leak_tls`) | 57 |
+| `test_uploads.py` over TLS (`test_uploads_tls`) | 39 |
 | `test_cors.py` | 23 |
 | `test_ws_write_race.py` | 7 |
 | `test_dns_rebinding.py` | 5 |
@@ -82,7 +84,7 @@ itself only checks the process exit code, not the count:
 | `test_tls_handshake_timeout.py` | 7 |
 | `test_https_redirect.py` | 48 |
 
-**1548 checks across 21 suites, 0 failures**, on a clean build.
+**1745 checks across 24 suites, 0 failures**, on a clean build.
 
 ## Running one suite manually
 
@@ -103,6 +105,7 @@ python tests/test_auth_hardening.py     build/tests/test_auth_hardening_server
 python tests/test_auth_bypass.py        build/tests/test_auth_bypass_server
 python tests/test_download_leak.py      build/tests/test_download_leak_server
 python tests/test_uploads.py            build/tests/test_uploads_server
+python tests/run_over_tls.py <cert> <key> tests/test_uploads.py build/tests/test_uploads_server
 python tests/test_cors.py               build/tests/test_cors_server
 python tests/test_ws_write_race.py      build/tests/test_ws_write_race_server
 python tests/test_tls_handshake_timeout.py build/tests/test_tls_handshake_timeout_server <cert> <key>

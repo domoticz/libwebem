@@ -237,6 +237,16 @@ if(WEBEM_ENABLE_SSL AND Python3_Interpreter_FOUND)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_https_redirect.py
                     $<TARGET_FILE:test_https_redirect_server> ${_webem_tls_cert} ${_webem_tls_key})
         set_tests_properties(test_https_redirect PROPERTIES TIMEOUT 120)
+
+        # The upload and download drivers once more, over TLS: the drivers and
+        # servers are the same, see run_over_tls.py.
+        add_test(NAME test_uploads_tls
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_over_tls.py ${_webem_tls_cert} ${_webem_tls_key}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/test_uploads.py $<TARGET_FILE:test_uploads_server>)
+        add_test(NAME test_download_leak_tls
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_over_tls.py ${_webem_tls_cert} ${_webem_tls_key}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/test_download_leak.py $<TARGET_FILE:test_download_leak_server>)
+        set_tests_properties(test_uploads_tls test_download_leak_tls PROPERTIES TIMEOUT 300)
     endif()
 elseif(NOT WEBEM_ENABLE_SSL)
     message(STATUS "webem tests: WEBEM_ENABLE_SSL is OFF -- test_tls_handshake_timeout "
