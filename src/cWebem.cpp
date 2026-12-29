@@ -3606,11 +3606,18 @@ namespace http {
 					size_t paramPos = opts_path.find_first_of('?');
 					if (paramPos != std::string::npos)
 						opts_path = opts_path.substr(0, paramPos);
-					std::lock_guard<std::mutex> lock(myWebem->m_configMutex);
-					auto it = myWebem->myOptionsHandlers.find(opts_path);
-					if (it != myWebem->myOptionsHandlers.end())
+					webem_page_function optionsFun;
 					{
-						it->second(session, req, rep);
+						std::lock_guard<std::mutex> lock(myWebem->m_configMutex);
+						auto it = myWebem->myOptionsHandlers.find(opts_path);
+						if (it != myWebem->myOptionsHandlers.end())
+							optionsFun = it->second;
+					}
+					// Called without the lock: a handler may use cWebem functions
+					// that take it (ApplyCorsHeaders, for one).
+					if (optionsFun)
+					{
+						optionsFun(session, req, rep);
 						return;
 					}
 				}
