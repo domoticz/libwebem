@@ -122,6 +122,37 @@ namespace http {
 			return host;
 		}
 
+		/// The bare host of a "host[:port]" value: the port goes, and so do the
+		/// brackets of an IPv6 literal ("[2001:db8::1]:443" gives "2001:db8::1").
+		/// Only a bracketed literal may contain ':' in the host itself. Text
+		/// after the closing bracket that is not a port, or brackets without an
+		/// IPv6 address, make the value malformed; it is then returned as it is,
+		/// so that it matches nothing.
+		static std::string HostWithoutPort(const std::string &hostPort)
+		{
+			if (!hostPort.empty() && hostPort.front() == '[')
+			{
+				const std::size_t closeBracket = hostPort.find(']');
+				if (closeBracket == std::string::npos)
+					return hostPort;
+				if (closeBracket + 1 < hostPort.size() && hostPort[closeBracket + 1] != ':')
+					return hostPort;
+				if (hostPort.find(':') > closeBracket)
+					return hostPort;
+				return hostPort.substr(1, closeBracket - 1);
+			}
+			return hostPort.substr(0, hostPort.find(':'));
+		}
+
+		/// A host name from the settings, in the form HostWithoutPort gives: an
+		/// IPv6 address may be configured with or without brackets.
+		static std::string ConfiguredHost(const std::string &configured)
+		{
+			if (configured.size() > 2 && configured.front() == '[' && configured.back() == ']')
+				return configured.substr(1, configured.size() - 2);
+			return configured;
+		}
+
 		/// Extracts just the host (no scheme, no port, brackets stripped from an
 		/// IPv6 literal) from an Origin header value, given the expected
 		/// "scheme://" prefix. Returns empty if origin does not start with that
@@ -133,13 +164,9 @@ namespace http {
 			if (origin.rfind(scheme, 0) != 0)
 				return std::string();
 			std::string hostPort = origin.substr(scheme.size());
-			// Same bracket-aware split as StripDefaultPort above (Origin's IPv6
-			// literals are bracketed exactly like a Host header's).
+			// Origin's IPv6 literals are bracketed exactly like a Host header's.
 			if (!hostPort.empty() && hostPort.front() == '[')
-			{
-				std::size_t closeBracket = hostPort.find(']');
-				return closeBracket == std::string::npos ? hostPort : hostPort.substr(1, closeBracket - 1);
-			}
+				return HostWithoutPort(hostPort);
 			std::size_t colonPos = hostPort.rfind(':');
 			return colonPos == std::string::npos ? hostPort : hostPort.substr(0, colonPos);
 		}
@@ -180,7 +207,7 @@ namespace http {
 					return false; // wrong scheme, or origin had no host at all
 				for (const auto &allowed : settings.allowed_hosts)
 				{
-					if (boost::iequals(originHost, allowed))
+					if (boost::iequals(originHost, ConfiguredHost(allowed)))
 						return true;
 				}
 				return false;
@@ -2114,18 +2141,12 @@ namespace http {
 
 		bool cWebem::CheckVHost(const request &req)
 		{
-			// Host header, name only (port stripped) -- shared by both checks below.
+			// Host header, name only (port and IPv6 brackets stripped) -- shared by
+			// both checks below.
 			std::string sHost;
 			const char *cHost = req.get_req_header(&req, "Host");
 			if (cHost != nullptr)
-			{
-				std::string scHost(cHost);
-				size_t iPos = scHost.find_first_of(":");
-				if (iPos != std::string::npos)
-					sHost = scHost.substr(0,iPos);
-				else
-					sHost = scHost;
-			}
+				sHost = HostWithoutPort(cHost);
 
 			// m_settings.allowed_hosts, when configured, validates Host on EVERY
 			// request -- HTTP or HTTPS, vhostname or not -- unlike the legacy
@@ -2147,7 +2168,7 @@ namespace http {
 				bool bHostAllowed = false;
 				for (const auto &allowed : m_settings.allowed_hosts)
 				{
-					if (boost::iequals(sHost, allowed))
+					if (boost::iequals(sHost, ConfiguredHost(allowed)))
 					{
 						bHostAllowed = true;
 						break;
@@ -2163,7 +2184,7 @@ namespace http {
 			if (m_settings.vhostname.empty() || !m_settings.is_secure())	// Only do vhost checking for Secure (https) server
 				return true;
 
-			std::string vHost = m_settings.vhostname;
+			std::string vHost = ConfiguredHost(m_settings.vhostname);
 
 			// When a vhostname is given, only respond to request addressed to it
 			if (cHost == nullptr)

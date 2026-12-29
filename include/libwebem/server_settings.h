@@ -158,6 +158,10 @@ public:
 	/// AddTrustedNetworks() -- set it to every hostname/address real clients
 	/// use to reach this server (e.g. "domoticz.lan", "192.168.1.10") if
 	/// trusted networks are in use. See docs/INTEGRATION.md.
+	///
+	/// An IPv6 address is listed with or without its brackets
+	/// ("2001:db8::1" or "[2001:db8::1]"), in the short form browsers use:
+	/// the comparison is by text.
 	std::vector<std::string> allowed_hosts;
 
 	/// Origins allowed to read cross-origin API responses, via

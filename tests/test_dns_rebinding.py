@@ -4,7 +4,8 @@ against the WebSocket trusted-network same-origin check.
 
 The server under test (test_dns_rebinding_server.cpp) trusts 127.0.0.1 (the
 same reverse-proxy-on-localhost deployment shape as test_cors_server.cpp) and
-configures allowed_hosts = ["127.0.0.1", "legit.example.com"].
+configures allowed_hosts = ["127.0.0.1", "legit.example.com", "2001:db8::1",
+"[2001:db8::2]"].
 
 Before this fix, the WebSocket same-origin check just compared the
 handshake's Origin header against the request's own (otherwise unvalidated,
@@ -182,6 +183,26 @@ def main():
               "rejected specifically by the Host allow-list check (400), before "
               "authentication (and the WebSocket Origin check) is even reached "
               "(status=%r)" % status)
+
+        print("\n[IPv6] the colons of a bracketed address are not a port separator")
+        for host in ("[2001:db8::1]", "[2001:db8::1]:%d" % p, "[2001:DB8::1]",
+                     "[2001:db8::2]", "[2001:db8::2]:%d" % p):
+            status = http_get_status(p, api_path, host)
+            check(status.startswith("HTTP/1.1 200"),
+                  "listed Host %s succeeds (status=%r)" % (host, status))
+        for host in ("[2001:db8::3]", "[2001:db8::3]:%d" % p, "[2001]", "[2001:db8::1",
+                     "[2001:db8::1]x", "[]", "2001:db8::1", "[127.0.0.1", "rebind.evil.com:%d" % p):
+            status = http_get_status(p, api_path, host)
+            check(status.startswith("HTTP/1.1 400"),
+                  "unlisted or malformed Host %s is rejected (status=%r)" % (host, status))
+        for host in ("[2001:db8::1]:%d" % p, "[2001:db8::2]:%d" % p):
+            status = ws_handshake_status(p, "/ws/echo", "http://" + host, host)
+            check(status.startswith("HTTP/1.1 101"),
+                  "upgrade from listed address %s accepted (status=%r)" % (host, status))
+        status = ws_handshake_status(p, "/ws/echo", "http://[2001:db8::3]:%d" % p,
+                                     "[2001:db8::1]:%d" % p)
+        check(not status.startswith("HTTP/1.1 101"),
+              "upgrade with an unlisted IPv6 Origin is refused (status=%r)" % status)
 
     print("\n%d checks, %d failure(s)" % (CHECKS, FAILURES))
     return 0 if FAILURES == 0 else 1

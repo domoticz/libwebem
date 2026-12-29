@@ -491,6 +491,9 @@ authentication is even reached), and the WebSocket same-origin check compares `O
 against this list instead of against the request's own `Host` header. An attacker's
 rebinding domain is never in the list, so it fails both checks.
 
+An IPv6 address is listed with or without its brackets (`"2001:db8::1"` or `"[2001:db8::1]"`),
+in the short form browsers use: the comparison is by text.
+
 `allowed_hosts` **defaults to empty**, which preserves the pre-fix behaviour exactly, so
 upgrading does not by itself break an existing deployment. But leaving it unset leaves
 DNS rebinding open on any deployment using `AddTrustedNetworks()` — set it if you use

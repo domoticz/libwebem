@@ -70,7 +70,8 @@ int main(int argc, char **argv)
 	// is deliberately NOT in this list, via an explicit Host header
 	// independent of where the TCP connection actually goes -- exactly what
 	// DNS rebinding achieves for a real browser.
-	settings.allowed_hosts = { "127.0.0.1", "legit.example.com" };
+	// One IPv6 address without and one with brackets: both forms are accepted.
+	settings.allowed_hosts = { "127.0.0.1", "legit.example.com", "2001:db8::1", "[2001:db8::2]" };
 
 	cWebem server(settings, "./www");
 

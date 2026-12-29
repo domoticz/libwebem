@@ -1004,6 +1004,38 @@ static void test_allowed_hosts_check()
         CHECK(web.CheckVHost(make_request({{"Host", "evil-legit.example.com"}})) == false);
         CHECK(web.CheckVHost(make_request({{"Host", "notlegit.example.com"}})) == false);
 
+        // Brackets are for IPv6 addresses only.
+        CHECK(web.CheckVHost(make_request({{"Host", "[legit.example.com]"}})) == false);
+
+        web.Stop();
+    }
+
+    // ---- vhostname: only checked for a TLS listener ----
+    struct SecureSettings : server_settings
+    {
+        SecureSettings() : server_settings(true) {}
+    };
+    server_settings s3 = s;
+    s3.listening_port = std::to_string(free_tcp_port());
+    {
+        cWebem web(s3, "./www");
+        web.m_settings = SecureSettings();
+
+        web.m_settings.vhostname = "legit.example.com";
+        CHECK(web.CheckVHost(make_request({{"Host", "legit.example.com"}})) == true);
+        CHECK(web.CheckVHost(make_request({{"Host", "legit.example.com:8443"}})) == true);
+        CHECK(web.CheckVHost(make_request({{"Host", "other.example.com"}})) == false);
+        CHECK(web.CheckVHost(make_request({})) == false);
+
+        for (const char *name : { "2001:db8::1", "[2001:db8::1]" })
+        {
+            web.m_settings.vhostname = name;
+            CHECK(web.CheckVHost(make_request({{"Host", "[2001:db8::1]"}})) == true);
+            CHECK(web.CheckVHost(make_request({{"Host", "[2001:db8::1]:443"}})) == true);
+            CHECK(web.CheckVHost(make_request({{"Host", "[2001:db8::2]:443"}})) == false);
+            CHECK(web.CheckVHost(make_request({{"Host", "2001"}})) == false);
+        }
+
         web.Stop();
     }
 }
