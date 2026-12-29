@@ -1157,6 +1157,7 @@ namespace http {
 
 		void cWebem::SetWebTheme(const std::string &themename)
 		{
+			std::lock_guard<std::mutex> lock(m_configMutex);
 			m_actTheme = "/styles/" + themename;
 		}
 
@@ -3847,13 +3848,19 @@ namespace http {
 					modify_info mInfo;
 					try
 					{
-						if (myWebem->m_actTheme.find("default") == std::string::npos)
+						std::string act_theme;
+						{
+							// SetWebTheme() may be called from another thread
+							std::lock_guard<std::mutex> lock(myWebem->m_configMutex);
+							act_theme = myWebem->m_actTheme;
+						}
+						if (act_theme.find("default") == std::string::npos)
 						{
 							// MOTE: A theme is being used (not default) so some theme specific processing might be neccessary
 							std::string uri = myWebem->ExtractRequestPath(requestCopy.uri);
 							if (uri.find("/images/") == 0)
 							{
-								std::string theme_images_path = myWebem->m_actTheme + uri;
+								std::string theme_images_path = act_theme + uri;
 								if (utils::file_exists((doc_root_ + theme_images_path).c_str()))
 								{
 									requestCopy.uri = myWebem->GetWebRoot() + theme_images_path;
@@ -3862,7 +3869,7 @@ namespace http {
 							}
 							else if ((uri.find("/styles/") == 0) && (uri.size() >= 15))
 							{
-								std::string theme_styles_path = myWebem->m_actTheme + uri.substr(15);
+								std::string theme_styles_path = act_theme + uri.substr(15);
 								if (utils::file_exists((doc_root_ + theme_styles_path).c_str()))
 								{
 									requestCopy.uri = myWebem->GetWebRoot() + theme_styles_path;
