@@ -71,6 +71,17 @@ namespace http {
 			return decodedPath == "/json.htm";
 		}
 
+		/// The code of a form action: "name" for the path "/name.webem". Empty when
+		/// the path is no action, which is also the case when ".webem" is only in
+		/// the query string or the path lies outside the web root.
+		static std::string ActionCode(const std::string &path)
+		{
+			const size_t q = path.find(".webem");
+			if ((q == std::string::npos) || (q < 2))
+				return std::string();
+			return path.substr(1, q - 1);
+		}
+
 		/// The decoded request path without the query string and the web root,
 		/// the key pages are dispatched on.
 		static std::string DecodedRequestPath(cWebem *webem, const std::string &uri)
@@ -926,11 +937,10 @@ namespace http {
 			if (!IsAction(req))
 				return false;
 
-			std::string uri = ExtractRequestPath(req.uri);
-
 			// find function matching action code
-			size_t q = uri.find(".webem");
-			std::string code = uri.substr(1, q - 1);
+			const std::string code = ActionCode(ExtractRequestPath(req.uri));
+			if (code.empty())
+				return false;
 			webem_action_function actionFun;
 			{
 				std::lock_guard<std::mutex> lock(m_configMutex);
@@ -3196,8 +3206,9 @@ namespace http {
 			reply rep;
 			if (!myWebem->IsAction(req) || myWebem->IsPageOverride(req, rep) || !myWebem->CheckVHost(req))
 				return false;
-			const std::string uri = myWebem->ExtractRequestPath(req.uri);
-			const std::string code = uri.substr(1, uri.find(".webem") - 1);
+			const std::string code = ActionCode(myWebem->ExtractRequestPath(req.uri));
+			if (code.empty())
+				return false;
 			{
 				std::lock_guard<std::mutex> lock(myWebem->m_configMutex);
 				if (myWebem->myFileUploads.find(code) == myWebem->myFileUploads.end())
