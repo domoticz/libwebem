@@ -247,11 +247,55 @@ namespace http {
 				return false;
 			}
 			bytes_consumed = frame.Consumed();
+			const std::string &frame_payload = frame.Payload();
+			// Control frames may arrive between the fragments of a message (RFC
+			// 6455 section 5.4). They are complete on their own and must not touch
+			// the message being reassembled.
+			switch (frame.Opcode()) {
+			case opcode_close:
+				// Answer with the client's own status code, as RFC 6455
+				// section 5.5.1 suggests; a close without a code, or with one
+				// that may not appear on the wire, gets an empty close back.
+				if (frame_payload.size() >= 2) {
+					const uint16_t code = (uint16_t)((((uint8_t)frame_payload[0]) << 8) | (uint8_t)frame_payload[1]);
+					if (IsSendableCloseCode(code))
+						SendClose(code, "");
+					else
+						SendClose((uint16_t)1002, "");
+				}
+				else {
+					SendClose(std::string());
+				}
+				keep_alive = false;
+				return false;
+			case opcode_ping:
+				SendPong(frame_payload);
+				return false;
+			case opcode_pong:
+				OnPong(frame_payload);
+				return false;
+			case opcode_continuation:
+			case opcode_text:
+			case opcode_binary:
+				// A continuation needs a message to continue, and a new message
+				// may only start once the previous one is complete.
+				if ((frame.Opcode() == opcode_continuation) == start_new_packet) {
+					SendClose((uint16_t)1002, "");
+					keep_alive = false;
+					return false;
+				}
+				break;
+			default:
+				// RFC 6455 S5.2: opcodes 0x03-0x07 and 0x0B-0x0F are reserved
+				// and carry no defined meaning: fail the connection.
+				SendClose((uint16_t)1002, "");
+				keep_alive = false;
+				return false;
+			}
 			if (start_new_packet) {
 				packet_data.clear();
 				last_opcode = frame.Opcode();
 			}
-			const std::string &frame_payload = frame.Payload();
 			// Cap the reassembled message before appending: a message is
 			// reassembled here one fragment at a time, and Parse()'s per-frame
 			// limit alone does nothing to bound how many fragments a chain of
@@ -268,65 +312,12 @@ namespace http {
 			if (frame.isFinal()) {
 				// packet is ready for packet handler
 				start_new_packet = true;
-				switch (last_opcode) {
-				case opcode_continuation:
-					// shouldn't occur here
-					return false;
-					break;
-				case opcode_text:
-					if (!OnReceiveText(packet_data)) {
-						keep_alive = false;
-						return false;
-					}
-					return true;
-					break;
-				case opcode_binary:
-					if (!OnReceiveBinary(packet_data)) {
-						keep_alive = false;
-						return false;
-					}
-					return true;
-					break;
-				case opcode_close:
-					// Answer with the client's own status code, as RFC 6455
-					// section 5.5.1 suggests; a close without a code, or with one
-					// that may not appear on the wire, gets an empty close back.
-					if (packet_data.size() >= 2) {
-						const uint16_t code = (uint16_t)((((uint8_t)packet_data[0]) << 8) | (uint8_t)packet_data[1]);
-						if (IsSendableCloseCode(code))
-							SendClose(code, "");
-						else
-							SendClose((uint16_t)1002, "");
-					}
-					else {
-						SendClose(std::string());
-					}
-					keep_alive = false;
-					return false;
-					break;
-				case opcode_ping:
-					SendPong(packet_data);
-					return false;
-					break;
-				case opcode_pong:
-					OnPong(packet_data);
-					return false;
-					break;
-				default:
-					// RFC 6455 S5.2: opcodes 0x03-0x07 and 0x0B-0x0F are reserved
-					// and carry no defined meaning. Without this case, a single
-					// reserved-opcode frame permanently wedges the state machine:
-					// start_new_packet was just set true above, but falling out
-					// of the switch without returning reaches the "wait for more
-					// fragments" code below, which sets it back to false --
-					// packet_data is then never cleared again and nothing is
-					// ever dispatched. Failing the connection here is what stops
-					// that; the caller (CWebsocket::parse's do-while drain loop
-					// in connection.cpp) then closes the connection.
-					SendClose((uint16_t)1002, "");
+				const bool handled = (last_opcode == opcode_binary) ? OnReceiveBinary(packet_data) : OnReceiveText(packet_data);
+				if (!handled) {
 					keep_alive = false;
 					return false;
 				}
+				return true;
 			}
 			// packet waits for more fragments
 			start_new_packet = false;
