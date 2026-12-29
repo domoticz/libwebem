@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 
 namespace http {
 	namespace server {
@@ -1447,6 +1448,10 @@ namespace http {
 							// from now on we are a persistant connection
 							keepalive_ = true;
 							// Create the handler via factory for this request path
+							// This is application code: when it throws, only this connection
+							// ends, with a close frame behind the 101 response.
+							std::string error_text;
+							try
 							{
 								auto* webem = request_handler_.Get_myWebem();
 								if (webem)
@@ -1495,10 +1500,24 @@ namespace http {
 										}
 									}
 								}
+								m_ws_session_id = reply_.ws_session.id;
+								start_ws_session_renewal();
+								websocket_parser.Start();
 							}
-							m_ws_session_id = reply_.ws_session.id;
-							start_ws_session_renewal();
-							websocket_parser.Start();
+							catch (const std::exception &e)
+							{
+								error_text = std::string("exception: ") + e.what();
+							}
+							catch (...)
+							{
+								error_text = "unknown exception";
+							}
+							if (!error_text.empty())
+							{
+								if (m_logger) m_logger->Log(LogLevel::Error, "%s -> %s while starting the websocket handler, closing the connection",
+									host_remote_endpoint_address_.c_str(), error_text.c_str());
+								WS_Close(1011, "");
+							}
 							// todo: check if multiple connection from the same client in CONNECTING state?
 						}
 						else if (reply_.status == reply::sse_stream) {
@@ -1537,22 +1556,44 @@ namespace http {
 							WriteThenSetConnectionType(sse_headers, ConnectionType::connection_sse);
 							keepalive_ = true;
 
-							auto* webem = request_handler_.Get_myWebem();
-							if (webem)
+							// Application code, as for a websocket above: a failure here ends
+							// this stream only.
+							std::string error_text;
+							try
 							{
-								std::string req_path = webem->ExtractRequestPath(request_.uri);
-								auto factory = webem->GetSseFactory(req_path);
-								if (factory)
+								auto* webem = request_handler_.Get_myWebem();
+								if (webem)
 								{
-									std::weak_ptr<connection> weak_self = shared_from_this();
-									auto writer = [weak_self](const std::string& data) {
-										if (auto self = weak_self.lock())
-											self->MyWrite(data);
-									};
-									sse_handler_ = factory(writer, reply_.sse_session, reply_.sse_context);
-									webem->RegisterSseHandler(sse_handler_);
-									sse_handler_->Start();
+									std::string req_path = webem->ExtractRequestPath(request_.uri);
+									auto factory = webem->GetSseFactory(req_path);
+									if (factory)
+									{
+										std::weak_ptr<connection> weak_self = shared_from_this();
+										auto writer = [weak_self](const std::string& data) {
+											if (auto self = weak_self.lock())
+												self->MyWrite(data);
+										};
+										sse_handler_ = factory(writer, reply_.sse_session, reply_.sse_context);
+										if (!sse_handler_)
+											throw std::runtime_error("no handler created");
+										webem->RegisterSseHandler(sse_handler_);
+										sse_handler_->Start();
+									}
 								}
+							}
+							catch (const std::exception &e)
+							{
+								error_text = std::string("exception: ") + e.what();
+							}
+							catch (...)
+							{
+								error_text = "unknown exception";
+							}
+							if (!error_text.empty())
+							{
+								if (m_logger) m_logger->Log(LogLevel::Error, "%s -> %s while starting the SSE handler, closing the connection",
+									host_remote_endpoint_address_.c_str(), error_text.c_str());
+								post_stop();
 							}
 							// Do NOT call read_more() -- SSE is server-to-client only.
 							// request_ is not needed again on this connection (the http
@@ -1790,7 +1831,30 @@ namespace http {
 					// in _buf until the next byte arrives from the network.
 					do {
 						begin = static_cast<const char*>(_buf->data().data());
-						result = websocket_parser.parse((const unsigned char*)begin, _buf->size(), bytes_consumed, keepalive_);
+						// parse() runs the application's message handler: an exception
+						// from there ends this connection only, it must not unwind out
+						// of this completion handler and stop the server thread.
+						bytes_consumed = 0;
+						std::string error_text;
+						try
+						{
+							result = websocket_parser.parse((const unsigned char*)begin, _buf->size(), bytes_consumed, keepalive_);
+						}
+						catch (const std::exception &e)
+						{
+							error_text = std::string("exception: ") + e.what();
+						}
+						catch (...)
+						{
+							error_text = "unknown exception";
+						}
+						if (!error_text.empty())
+						{
+							if (m_logger) m_logger->Log(LogLevel::Error, "%s -> %s in websocket message handler, closing the connection",
+								host_remote_endpoint_address_.c_str(), error_text.c_str());
+							keepalive_ = false;
+							WS_Close(1011, "");
+						}
 						_buf->consume(bytes_consumed);
 					} while (keepalive_ && bytes_consumed > 0 && _buf->size() > 0);
 
