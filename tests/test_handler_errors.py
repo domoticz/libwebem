@@ -15,7 +15,8 @@ running:
 - a form action URL without an action code is an ordinary request
 
 Also here, because the server prints its log: credentials, cookies and tokens
-of a request do not appear in the log lines.
+of a request do not appear in the log lines, and behind a proxy the access log
+names the client, also for a request that was answered with an error.
 
 Usage:
     python test_handler_errors.py <path-to-test_handler_errors_server[.exe]>
@@ -51,12 +52,12 @@ def free_port():
 
 
 class Server:
-    def __init__(self, exe):
+    def __init__(self, exe, *args):
         self.port = free_port()
         self.lines = []
         exe = os.path.abspath(exe)
         self.proc = subprocess.Popen(
-            [exe, str(self.port)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            [exe, str(self.port)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, bufsize=1, cwd=os.path.dirname(exe))
         self.ready = threading.Event()
         threading.Thread(target=self._drain, daemon=True).start()
@@ -124,14 +125,14 @@ def ping(server):
 
 
 class WsClient:
-    def __init__(self, port, path):
+    def __init__(self, port, path, extra=""):
         self.s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         self.s.settimeout(5.0)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         self.s.sendall((
             "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n"
             "Upgrade: websocket\r\nOrigin: http://127.0.0.1\r\n"
-            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n" % (path, key)).encode("ascii"))
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n%s\r\n" % (path, key, extra)).encode("ascii"))
         self.buf = b""
         while b"\r\n\r\n" not in self.buf and self._fill():
             pass
@@ -293,6 +294,22 @@ def test_log(server):
             check(len(sid) >= 16 and sid not in text, "the new session id is not in the log")
 
 
+def test_client_address(server):
+    print("client address behind a proxy")
+    viewer = base64.b64encode(b"viewer:test").decode("ascii")
+    cases = (("GET", "/api/ping", (), "8.8.4.1", 200),
+             ("GET", "/api/throw", (), "8.8.4.2", 500),
+             ("POST", "/save.webem", (("Authorization", "Basic " + viewer),), "8.8.4.3", 403))
+    for method, path, headers, client, expected in cases:
+        answer = http(server.port, method, path, list(headers) + [("X-Forwarded-For", client)])
+        check(status(answer) == expected, "%s: %d (got %d)" % (path, expected, status(answer)))
+        check(server.logged(client + " "), "%s: the access log has the address of the client" % path)
+    ws = WsClient(server.port, "/ws/handle", "X-Forwarded-For: 8.8.4.4\r\n")
+    check(ws.head.startswith(b"HTTP/1.1 101"), "websocket through the proxy is open")
+    check(server.logged("UPGRADE from 8.8.4.4"), "the websocket handler gets the address of the client")
+    ws.close()
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: test_handler_errors.py <server executable>")
@@ -302,6 +319,11 @@ def main():
         for test in (test_pages, test_websockets, test_streams, test_options, test_actions, test_log):
             test(server)
         check(server.alive(), "server ran until the end")
+    finally:
+        server.stop()
+    server = Server(sys.argv[1], "proxy")
+    try:
+        test_client_address(server)
     finally:
         server.stop()
     print("%d checks, %d failure(s)" % (CHECKS, FAILURES))

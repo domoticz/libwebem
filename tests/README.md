@@ -88,10 +88,10 @@ itself only checks the process exit code, not the count:
 | `test_ws_close.py` | 97 |
 | `test_tls_handshake_timeout.py` | 7 |
 | `test_https_redirect.py` | 48 |
-| `test_handler_errors.py` | 57 |
-| `test_tls_reload.py` | 17 |
+| `test_handler_errors.py` | 65 |
+| `test_tls_reload.py` | 24 |
 
-**2004 checks across 27 suites, 0 failures**, on a clean build.
+**2019 checks across 27 suites, 0 failures**, on a clean build.
 
 ## Running one suite manually
 

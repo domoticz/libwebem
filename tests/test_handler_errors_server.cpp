@@ -24,7 +24,9 @@
 // Everything the server logs goes to stdout with a "LOG " prefix, so the driver
 // can check what is and what is not in it.
 //
-// Usage: test_handler_errors_server <port>
+// Usage: test_handler_errors_server <port> [proxy]
+//
+// With "proxy", 127.0.0.1 is a reverse proxy that sends X-Forwarded-For.
 //
 #include <libwebem/cWebem.h>
 #include <libwebem/ISseHandler.h>
@@ -59,6 +61,15 @@ public:
 		va_end(args);
 	}
 
+	bool IsAccessLogEnabled() override { return true; }
+	void AccessLog(const char *fmt, ...) override
+	{
+		va_list args;
+		va_start(args, fmt);
+		Print(fmt, args);
+		va_end(args);
+	}
+
 private:
 	void Print(const char *fmt, va_list args)
 	{
@@ -85,8 +96,10 @@ public:
 		: writer_(std::move(writer)), where_(where)
 	{
 	}
-	void OnUpgrade(const WebsocketUpgradeInfo &) override
+	void OnUpgrade(const WebsocketUpgradeInfo &info) override
 	{
+		std::printf("UPGRADE from %s\n", info.remote_address.c_str());
+		std::fflush(stdout);
 		if (where_ == ThrowIn::Upgrade)
 			throw std::runtime_error("OnUpgrade failed");
 	}
@@ -138,7 +151,7 @@ int main(int argc, char **argv)
 {
 	if (argc < 2)
 	{
-		std::fprintf(stderr, "usage: %s <port>\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <port> [proxy]\n", argv[0]);
 		return 2;
 	}
 
@@ -147,11 +160,18 @@ int main(int argc, char **argv)
 	settings.listening_port = argv[1];
 	settings.server_name = "libwebem-handler-errors-test/1.0";
 
+	const bool behind_proxy = (argc > 2) && (std::string(argv[2]) == "proxy");
+	if (behind_proxy)
+		settings.trusted_proxy_header_family = ProxyHeaderFamily::XForwardedFor;
+
 	cWebem server(settings, "./www", std::make_shared<StdoutLogger>());
 	server.SetAuthenticationMethod(AUTH_BASIC);
 	server.SetAllowPlainBasicAuth(true);
 	// Password is the MD5 of "test".
 	server.AddUserPassword(1, "test", "098f6bcd4621d373cade4e832627b4f6", "", "", URIGHTS_ADMIN, 0);
+	server.AddUserPassword(2, "viewer", "098f6bcd4621d373cade4e832627b4f6", "", "", URIGHTS_VIEWER, 0);
+	if (behind_proxy)
+		server.AddTrustedNetworks("127.0.0.1");
 
 	auto page = [&server](const char *path, const webem_page_function &fun) {
 		server.RegisterPageCode(path, fun, /*bypassAuthentication=*/true);

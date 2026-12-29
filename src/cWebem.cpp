@@ -3587,9 +3587,21 @@ namespace http {
 				rep = reply::stock_reply(reply::forbidden);
 				return;
 			}
-			const bool bUseRealHost = !realHost.empty();
-			if (bUseRealHost)
+			if (!realHost.empty())
 				rep.originHost = realHost;
+			// A stock reply further on replaces the whole reply. The address of the
+			// client is put back on every way out: the access log and the upgrade
+			// information of a websocket use it.
+			struct OriginHostGuard
+			{
+				reply &rep;
+				std::string host;
+				~OriginHostGuard()
+				{
+					if (!host.empty())
+						rep.originHost.swap(host);
+				}
+			} originHostGuard{ rep, realHost };
 
 			// 3b) Check if the remote client is known and update the last seen time.
 			// TrackRemoteClient owns the locking: this cache used to be a process-wide
@@ -3691,8 +3703,6 @@ namespace http {
 				if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] Logout : Logging out User %s (%d)", myWebem->GetPort().c_str(), session.username.c_str(), session.rights);
 
 				rep = reply::stock_reply(reply::no_content);
-				if(bUseRealHost)
-					rep.originHost = realHost;
 
 				//Remove the session of the cookie, its id is only set when the token was right
 				if (!session.id.empty())
@@ -3751,8 +3761,6 @@ namespace http {
 			{
 				if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] Did not find suitable Authorization!", myWebem->GetPort().c_str());
 				send_authorization_request(req, rep);
-				if(bUseRealHost)
-					rep.originHost = realHost;
 				return;
 			}
 
@@ -3765,8 +3773,6 @@ namespace http {
 			{
 				if (m_logger) m_logger->Debug(DebugCategory::Auth, "[web:%s] Cross-site request without session cookie refused (remote address: %s)", myWebem->GetPort().c_str(), session.remote_host.c_str());
 				rep = reply::stock_reply(reply::forbidden);
-				if (bUseRealHost)
-					rep.originHost = realHost;
 				return;
 			}
 
@@ -3794,8 +3800,6 @@ namespace http {
 				{
 					if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] Whitelisted request names a non-whitelisted command in its body!", myWebem->GetPort().c_str());
 					send_authorization_request(req, rep);
-					if(bUseRealHost)
-						rep.originHost = realHost;
 					return;
 				}
 			}
