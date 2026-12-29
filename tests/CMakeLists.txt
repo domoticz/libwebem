@@ -36,6 +36,13 @@ add_executable(webem_test_https_redirect test_https_redirect.cpp)
 target_link_libraries(webem_test_https_redirect PRIVATE webem Boost::boost)
 add_test(NAME webem_test_https_redirect COMMAND webem_test_https_redirect)
 
+# Unusual, damaged and very large input: control frames between the fragments of
+# a WebSocket message, form decoding (same results as before, linear time),
+# trusted network entries that are not valid, form action paths without a code.
+add_executable(webem_test_input_handling test_input_handling.cpp)
+target_link_libraries(webem_test_input_handling PRIVATE webem Boost::boost)
+add_test(NAME webem_test_input_handling COMMAND webem_test_input_handling)
+
 # Regression test for the httpoxy class of bugs (CVE-2016-5385): a "Proxy:" request
 # header must not become HTTP_PROXY in the PHP/CGI child's environment. Calls
 # fastcgi_parser::handlePHP() directly, so it needs src/ (an internal, non-installed
@@ -133,6 +140,12 @@ target_link_libraries(test_ws_close_server PRIVATE webem Boost::boost)
 add_executable(test_uploads_server test_uploads_server.cpp)
 target_link_libraries(test_uploads_server PRIVATE webem Boost::boost)
 
+# Server used by test_handler_errors.py: page, WebSocket, SSE and OPTIONS
+# handlers that throw, return nothing or call back into the server, and a log
+# that must not contain the credentials of a request.
+add_executable(test_handler_errors_server test_handler_errors_server.cpp)
+target_link_libraries(test_handler_errors_server PRIVATE webem Boost::boost)
+
 # Integration tests: each Python driver launches its own server binary over a
 # loopback TCP port and exercises it from outside the process, so they cover
 # things the in-process unit tests structurally cannot (real accept()/socket
@@ -167,12 +180,13 @@ if(Python3_Interpreter_FOUND)
     webem_add_python_test(test_initial_request_timeout   test_initial_request_timeout.py   test_initial_request_timeout_server)
     webem_add_python_test(test_ws_close                  test_ws_close.py                  test_ws_close_server)
     webem_add_python_test(test_uploads                   test_uploads.py                   test_uploads_server)
+    webem_add_python_test(test_handler_errors            test_handler_errors.py            test_handler_errors_server)
 else()
     message(STATUS "webem tests: Python 3 interpreter not found -- the Python-driven "
                     "integration tests (test_connection_limits, test_proxy_trust, "
                     "test_accept_resilience, test_auth_hardening, test_auth_bypass, test_download_leak, "
                     "test_cors, test_ws_write_race, test_dns_rebinding, "
-                    "test_initial_request_timeout, test_ws_close, test_uploads) will not be registered with ctest. "
+                    "test_initial_request_timeout, test_ws_close, test_uploads, test_handler_errors) will not be registered with ctest. "
                     "Install Python 3 and re-run cmake to enable them.")
 endif()
 
@@ -247,6 +261,17 @@ if(WEBEM_ENABLE_SSL AND Python3_Interpreter_FOUND)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_over_tls.py ${_webem_tls_cert} ${_webem_tls_key}
                     ${CMAKE_CURRENT_SOURCE_DIR}/test_download_leak.py $<TARGET_FILE:test_download_leak_server>)
         set_tests_properties(test_uploads_tls test_download_leak_tls PROPERTIES TIMEOUT 300)
+
+        # Certificate files replaced while the server runs: damaged, incomplete
+        # and mismatching files leave the old certificate in use. The driver
+        # makes its own certificates with openssl.
+        add_executable(test_tls_reload_server test_tls_reload_server.cpp)
+        target_link_libraries(test_tls_reload_server PRIVATE webem Boost::boost)
+
+        add_test(NAME test_tls_reload
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_tls_reload.py
+                    $<TARGET_FILE:test_tls_reload_server> ${WEBEM_OPENSSL_EXECUTABLE})
+        set_tests_properties(test_tls_reload PROPERTIES TIMEOUT 120)
     endif()
 elseif(NOT WEBEM_ENABLE_SSL)
     message(STATUS "webem tests: WEBEM_ENABLE_SSL is OFF -- test_tls_handshake_timeout "

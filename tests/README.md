@@ -3,7 +3,8 @@
 This directory holds two kinds of tests:
 
 - **Unit tests** (`webem_tests`, `webem_test_http_framing`, `webem_test_session_lifetime`,
-  `webem_test_hash_and_reply`, `webem_test_response_headers`, `webem_test_https_redirect`) - standalone executables,
+  `webem_test_hash_and_reply`, `webem_test_response_headers`, `webem_test_https_redirect`,
+  `webem_test_input_handling`) - standalone executables,
   each with its own `main()` and a lightweight `CHECK()` macro harness (no external test
   framework). They exercise the library in-process: parsing, framing, hashing, session
   bookkeeping, header/CORS primitives.
@@ -23,6 +24,7 @@ This directory holds two kinds of tests:
 | `webem_test_hash_and_reply` | `request::print()` returns each request's own parameters rather than a cached first result; `ConstantTimeEquals` never treats two empty inputs as equal; hash functions match known vectors; `reply::set_content_from_file` succeeds on a real file and fails cleanly (no throw) on a missing one. |
 | `webem_test_response_headers` | `reply::add_header`/`add_header_attachment`/`set_download_file` reject embedded control characters (CRLF header injection, including via a user-supplied download attachment name) instead of emitting them; `add_cors_headers` never echoes an unlisted Origin or emits a bare `*`, and adds `Vary: Origin` only when it does echo one. A download with `delete_after` deletes its file exactly once, with the last copy of the reply; a refused call leaves the file alone; HSTS has no `preload`. |
 | `webem_test_https_redirect` | The byte-level logic behind `ssl_server_settings::redirect_plain_http` (`redirect.h`): first-byte classification (0x16 is TLS, a letter is HTTP, anything else is closed); 301 for GET/HEAD and 308 for other methods; the Location keeps path and query and uses the Host port when it is 1..65535 (a port mapping), else the listening port (no port, out of range, non-numeric, or a Host that is not used); the incremental head-end search finds the end at every split and with one-byte segments without rescanning; a Host that fails the character whitelist (bare IPv6, `/`, `@`, spaces, non-ASCII, over-long) or is outside `allowed_hosts` is never echoed, the local address is used instead (IPv6 bracketed, IPv4-mapped shown as IPv4, zone id dropped); IPv6 literals keep their brackets; a malformed request line, absolute-form/`*`/CONNECT targets, raw CR/LF/NUL (response splitting), a duplicate Host and a head over 8 KiB all get a 400 with no Location. |
+| `webem_test_input_handling` | Control frames between the fragments of a WebSocket message are answered and leave the message intact; a continuation without a message, a new message inside an unfinished one and a reserved opcode are closed with 1002; `url_decode` gives the same result as its slower predecessor, also for damaged escapes, and large form values decode in linear time; damaged trusted network entries are ignored; a request path without an action code is not an action. |
 | `test_connection_limits.py` | End-to-end: the per-connection request budget closes a keep-alive connection at the configured count and advertises it honestly; the global connection cap refuses excess connections and frees slots on close; the per-address cap is disabled by default (so a reverse-proxy deployment isn't throttled) and enforced when configured; a client that stops reading a push feed is dropped once the write-queue bound is hit; a POST body dribbled across many small, delayed TCP writes still parses completely and correctly. |
 | `test_proxy_trust.py` | The rightmost entry in a forwarded-header chain is trusted, never the leftmost (the client-controlled end); a forged loopback/link-local/unspecified address is filtered out of the chain rather than falling back to the trusted proxy's own address; private-range addresses are not filtered (they're legitimate LAN clients); `Forwarded:` header parsing handles RFC 7239 forms including the `for=` precedence case. |
 | `test_accept_resilience.py` | The accept loop keeps re-arming itself after accept-time errors (a connection reset before accept, or exceeding the connection cap) instead of silently dying and leaving the listener unreachable until a restart. |
@@ -36,6 +38,8 @@ This directory holds two kinds of tests:
 | `test_tls_handshake_timeout.py` | A client that completes the TCP handshake but never sends a TLS ClientHello is dropped near the configured `tls_handshake_timeout` instead of being held open indefinitely (previously bounded only by the 20-minute abandoned-connection timeout). Needs `openssl` at configure time to generate a throwaway self-signed certificate; see below. |
 | `test_https_redirect.py` | `redirect_plain_http` against a real TLS listener. On: plain GET/HEAD get 301 and POST (with a 64 KiB body, not reset) gets 308 to the same path and query, a Host port is kept (port mapping) and an out-of-range or non-numeric one falls back to the real port, a head sent one byte per segment is answered, a forged Host is replaced by the local address, an IPv6 Host keeps its brackets, a missing Host falls back to the local address, a malformed or over-long request gets 400, a non-HTTP first byte is closed at once, a silent client and a client dripping its head a byte at a time are both dropped by the one handshake deadline, urllib follows the redirect to https and gets 200, and TLS GET and POST keep working. With `allowed_hosts` set, a listed Host is used and one outside the list gets the local address and port; that server also runs ECDHE-only ciphers with no DH file. No error is logged at startup with an empty DH file path, while a missing DH file still logs one. Off: plain HTTP gets no HTTP response (the TLS layer closes it), the handshake timeout still applies and TLS works. Uses the same throwaway certificate as `test_tls_handshake_timeout.py`. |
 | `test_ws_close.py` | The WebSocket close handshake: a client close frame is answered with its own status code and the TCP connection closed promptly; a handler returning false closes with `GetCloseStatus()` (1000 by default, also for a handler written against the original interface); `WebsocketUpgradeInfo::close` works from an application thread and from `OnUpgrade()` before the 101, keeps frame order and ignores a second close; `OnUpgrade()` sees Origin, Host and path; nothing ever follows a close frame (also after a close from `OnUpgrade()` with a greeting written in `Start()`); invalid codes (0 included) become 1000 with the reason kept and long reasons are cut on a UTF-8 boundary; an oversized frame or message gets 1009 and a protocol error 1002, each closed promptly; the server half-closes after its close frame and still takes data from the client; a client that stops reading gets 1013 and one that never reads at all is dropped by the 5 s close grace timer; `ws_pong_timeout` drops a client that ignores the ping and keeps one that answers (any pong counts), and nothing changes with it off. Every handler the factory creates gets exactly one `Stop()` and none is destroyed without it: under a storm of upgrades aborted with a TCP reset, on normal closes, and when the server shuts down before the 101 response or the SSE headers are written (an SSE handler alike), where `Stop()` must come from the shutdown itself, not from a later fallback; a `Stop()` queued for the cleanup thread just before the shutdown still runs, also when a handler's `Stop()` itself calls `cWebem::Stop()`, on the cleanup thread or on the io thread during a shutdown already under way. Takes about 30 s (the server pings after 20 s of silence). |
+| `test_handler_errors.py` | A page handler that throws is answered with 500; an exception from a WebSocket or SSE handler or its factory ends that connection only; an OPTIONS handler may call back into the server; damaged action paths are answered; the server keeps answering after each of these, and its log holds no credentials, tokens or session ids. |
+| `test_tls_reload.py` | Certificate, key and DH files replaced while the server runs are picked up; damaged, missing or mismatching files keep the loaded certificate in use, are logged once per distinct error, and are retried until the new files load. Needs `openssl`, see below. |
 
 ## Running everything
 
@@ -49,7 +53,7 @@ All unit-test and Python-driven suites are registered with `add_test`, so `ctest
 the one command that runs the whole thing — nobody needs to know which server binary pairs
 with which Python driver. Python-driven tests are skipped at configure time (with a
 `message(STATUS ...)` explaining why, not a hard failure) if no Python 3 interpreter is
-found; `test_tls_handshake_timeout`, `test_https_redirect`, `test_uploads_tls` and `test_download_leak_tls` are
+found; `test_tls_handshake_timeout`, `test_https_redirect`, `test_tls_reload`, `test_uploads_tls` and `test_download_leak_tls` are
 additionally skipped if no `openssl` executable is found, or if `WEBEM_ENABLE_SSL` is off.
 
 Expected check counts as of this suite — every unit binary and Python driver prints
@@ -65,6 +69,7 @@ itself only checks the process exit code, not the count:
 | `webem_test_hash_and_reply` | 26 |
 | `webem_test_response_headers` | 65 |
 | `webem_test_https_redirect` | 199 |
+| `webem_test_input_handling` | 185 |
 | `webem_test_httpoxy` | 4 |
 | `test_connection_limits.py` | 10 |
 | `test_proxy_trust.py` | 24 |
@@ -83,8 +88,10 @@ itself only checks the process exit code, not the count:
 | `test_ws_close.py` | 97 |
 | `test_tls_handshake_timeout.py` | 7 |
 | `test_https_redirect.py` | 48 |
+| `test_handler_errors.py` | 57 |
+| `test_tls_reload.py` | 17 |
 
-**1745 checks across 24 suites, 0 failures**, on a clean build.
+**2004 checks across 27 suites, 0 failures**, on a clean build.
 
 ## Running one suite manually
 
@@ -110,6 +117,8 @@ python tests/test_cors.py               build/tests/test_cors_server
 python tests/test_ws_write_race.py      build/tests/test_ws_write_race_server
 python tests/test_tls_handshake_timeout.py build/tests/test_tls_handshake_timeout_server <cert> <key>
 python tests/test_https_redirect.py      build/tests/test_https_redirect_server <cert> <key>
+python tests/test_handler_errors.py      build/tests/test_handler_errors_server
+python tests/test_tls_reload.py          build/tests/test_tls_reload_server <openssl>
 ```
 
 (`.exe` suffix on Windows.) `test_tls_handshake_timeout.py` additionally needs a
