@@ -98,8 +98,9 @@ namespace http {
 		/// serialises it as scheme "://" host, with the port omitted when it is
 		/// the scheme's default), but a Host header that explicitly repeats the
 		/// default port -- "Host: example.com:80" over plain HTTP, say -- is
-		/// still perfectly legal, so the two need normalising onto the same
-		/// footing before OriginMatchesRequestHost can compare them.
+		/// still perfectly legal, and a program that builds its own Origin may
+		/// write the default port there too, so both need normalising onto the
+		/// same footing before OriginMatchesRequestHost can compare them.
 		static std::string StripDefaultPort(const std::string &host, bool isSecure)
 		{
 			const std::string defaultPort = isSecure ? "443" : "80";
@@ -213,19 +214,18 @@ namespace http {
 				return false;
 			}
 
-			// Fallback: no allow-list configured. Preserves the pre-fix comparison
-			// exactly (including its case-sensitivity, see below) so existing
-			// deployments see no behaviour change until they opt in.
+			// Fallback: no allow-list configured. Origin is compared with this
+			// request's own Host, both without the default port of the scheme.
 			const char *hostHeader = request::get_req_header(&req, "Host");
 			if (!hostHeader)
 				return false;
-			std::string expected = scheme;
-			expected += StripDefaultPort(hostHeader, isSecure);
+			if (origin.rfind(scheme, 0) != 0)
+				return false;
 			// Deliberately case-sensitive: browsers lower-case both the scheme and
 			// the host when they serialise Origin (RFC 6454), so a real same-origin
 			// request always arrives already normalised to match hostHeader's case
 			// as sent by that same browser in its own request line.
-			return origin == expected;
+			return StripDefaultPort(origin.substr(scheme.size()), isSecure) == StripDefaultPort(hostHeader, isSecure);
 		}
 
 		/**

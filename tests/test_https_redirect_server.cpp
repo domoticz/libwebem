@@ -14,7 +14,7 @@
 //   test_https_redirect_server <port> <redirect_plain_http 0|1>
 //       <tls_handshake_timeout_seconds> <cert_file> <key_file>
 //       [allowed=<host>,<host>...] [ciphers=<openssl cipher list>]
-//       [dh=<DH parameters file>]
+//       [dh=<DH parameters file>] [trust=<network>]
 //
 // Every Error-level log line is printed on stdout as "LOG ERROR <text>",
 // so the driver can check that a configuration logs no error (an empty DH
@@ -24,6 +24,7 @@
 //   /api/ping  -> 200, tiny JSON body, over a completed TLS handshake.
 //   /api/echo  -> 200, the POST body length as JSON, so a redirected POST
 //                 that a client re-sends over TLS can be checked.
+//   /ws/any    -> WebSocket; needs trust=, because it asks for a sign-in.
 //
 // Prints "READY <port>" on stdout once listening.
 //
@@ -34,6 +35,7 @@
 #endif
 
 #include <libwebem/IWebServerLogger.h>
+#include <libwebem/IWebsocketHandler.h>
 
 #include <cstdarg>
 #include <cstdio>
@@ -60,6 +62,15 @@ class StdoutErrorLogger : public IWebServerLogger
 		std::fflush(stdout);
 	}
 	void Debug(DebugCategory, const char *, ...) override {}
+};
+
+// Does nothing: only the answer to the upgrade request matters.
+class SilentWsHandler : public IWebsocketHandler
+{
+      public:
+	bool Handle(const std::string &, bool) override { return true; }
+	void Start() override {}
+	void Stop() override {}
 };
 
 static std::vector<std::string> SplitComma(const std::string &s)
@@ -99,6 +110,7 @@ int main(int argc, char **argv)
 	settings.certificate_chain_file_path = argv[4];
 	settings.private_key_file_path = argv[5];
 
+	std::string trusted_network;
 	for (int i = 6; i < argc; ++i) {
 		const std::string arg = argv[i];
 		if (arg.rfind("allowed=", 0) == 0)
@@ -107,6 +119,8 @@ int main(int argc, char **argv)
 			settings.cipher_list = arg.substr(8);
 		else if (arg.rfind("dh=", 0) == 0)
 			settings.tmp_dh_file_path = arg.substr(3);
+		else if (arg.rfind("trust=", 0) == 0)
+			trusted_network = arg.substr(6);
 	}
 
 	cWebem server(settings, "./www", std::make_shared<StdoutErrorLogger>());
@@ -115,6 +129,17 @@ int main(int argc, char **argv)
 	// register one even though every endpoint below bypasses it anyway.
 	server.AddUserPassword(1, "test", "098f6bcd4621d373cade4e832627b4f6", "", "",
 			       URIGHTS_ADMIN, 0);
+
+	if (!trusted_network.empty())
+		server.AddTrustedNetworks(trusted_network);
+
+	server.RegisterWebsocketEndpoint(
+		"/ws/any",
+		[](cWebem *, std::function<void(const std::string &)>,
+		   std::function<void(const std::string &)>, const WebEmSession &) {
+			return std::make_shared<SilentWsHandler>();
+		},
+		/*protocol=*/"");
 
 	server.RegisterPageCode(
 		"/api/ping",

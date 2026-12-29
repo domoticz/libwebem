@@ -237,6 +237,19 @@ def main():
         check(status.startswith("HTTP/1.1 101"),
               "explicit ':80' Host still matches Origin with the port elided (status=%r)" % status)
 
+        print("\n[websocket] a default port written out in Origin is the same address, "
+              "another port is not")
+        for origin, host, ok in (("http://example.com:80", "example.com", True),
+                                 ("http://example.com:80", "example.com:80", True),
+                                 ("http://[::1]:80", "[::1]", True),
+                                 ("http://[2001:db8::80]", "[2001:db8::80]", True),
+                                 ("http://example.com:81", "example.com", False),
+                                 ("http://example.com:443", "example.com", False),
+                                 ("http://example.com", "example.com:81", False)):
+            status = ws_handshake_status(p, "/ws/echo", origin, host_header=host)
+            check(status.startswith("HTTP/1.1 101" if ok else "HTTP/1.1 403"),
+                  "Origin %s with Host %s (status=%r)" % (origin, host, status))
+
         # ---- runtime policy switches (cWebem::SetCorsPolicy) ----------------
 
         def set_policy(origins, trusted):

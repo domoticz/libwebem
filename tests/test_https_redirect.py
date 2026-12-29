@@ -299,6 +299,28 @@ def test_redirect_allowed_hosts(exe, cert_file, key_file):
         check(srv.alive(), "server process is still running")
 
 
+def test_websocket_origin(exe, cert_file, key_file):
+    print("\n[websocket] Origin and Host over TLS, with and without the default port 443")
+    with Server(exe, True, cert_file, key_file, extra=["trust=127.0.0.1/32"]) as srv:
+        for origin, host, wanted in (
+                ("https://example.com", "example.com", b"101"),
+                ("https://example.com:443", "example.com", b"101"),
+                ("https://example.com", "example.com:443", b"101"),
+                ("https://example.com:8443", "example.com:8443", b"101"),
+                ("https://[2001:db8::1]:443", "[2001:db8::1]", b"101"),
+                ("https://example.com:80", "example.com", b"403"),
+                ("https://example.com:8443", "example.com", b"403"),
+                ("http://example.com", "example.com", b"403"),
+                ("https://other.example", "example.com", b"403")):
+            resp = tls_request(srv.port, (
+                "GET /ws/any HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                "Origin: %s\r\nSec-WebSocket-Version: 13\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n" % (host, origin)).encode(), timeout=2.0)
+            check(resp.startswith(b"HTTP/1.1 " + wanted),
+                  "Origin %s with Host %s gets %s (got %r)" % (origin, host, wanted.decode(), resp[:12]))
+        check(srv.alive(), "server process is still running")
+
+
 def test_bad_dh_file_still_logged(exe, cert_file, key_file):
     print("\n[DH file] a configured DH file that does not exist is still an error")
     with Server(exe, True, cert_file, key_file, extra=["dh=does_not_exist_dhparam.pem"]) as srv:
@@ -340,6 +362,7 @@ def main():
     test_redirect_off(exe, cert_file, key_file)
     test_redirect_allowed_hosts(exe, cert_file, key_file)
     test_bad_dh_file_still_logged(exe, cert_file, key_file)
+    test_websocket_origin(exe, cert_file, key_file)
 
     print("\n%d checks, %d failure(s)" % (CHECKS, FAILURES))
     return 0 if FAILURES == 0 else 1
