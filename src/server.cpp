@@ -378,8 +378,17 @@ void ssl_server::load_dh_parameters(boost::asio::ssl::context &ctx)
 	std::ifstream ifs(settings_.tmp_dh_file_path.c_str());
 	std::string content((std::istreambuf_iterator<char>(ifs)),
 			(std::istreambuf_iterator<char>()));
-	if (content.find("DH PARAMETERS") != std::string::npos) {
-		ctx.use_tmp_dh_file(settings_.tmp_dh_file_path);
+	// Only that block is kept: the file can hold the private key as well
+	const std::string label = "DH PARAMETERS-----";
+	const size_t header = content.find(label);
+	if (header != std::string::npos) {
+		const size_t begin = content.rfind("-----BEGIN ", header);
+		const size_t footer = content.find(label, header + label.size());
+		if ((begin == std::string::npos) || (footer == std::string::npos))
+			throw std::runtime_error("incomplete DH parameters");
+		const std::string block = content.substr(begin, footer + label.size() - begin) + "\n";
+		ctx.use_tmp_dh(boost::asio::buffer(block));
+		dh_parameters_ = block;
 		if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] 'DH PARAMETERS' found in file %s", settings_.listening_port.c_str(), settings_.tmp_dh_file_path.c_str());
 	} else {
 		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL DH parameters from file %s", settings_.listening_port.c_str(), settings_.tmp_dh_file_path.c_str());
@@ -497,11 +506,14 @@ void ssl_server::reload_certificate()
 	if (X509_STORE_up_ref(store) == 1)
 		SSL_CTX_set_cert_store(fresh.native_handle(), store);
 
+	// The DH parameters in use stay in use, whatever happened to their file.
+	// reload_dh_parameters() replaces them when that file changed.
+	if (!dh_parameters_.empty())
+		fresh.use_tmp_dh(boost::asio::buffer(dh_parameters_));
+
 	context_ = std::move(fresh);
 	cert_chain_stamp_ = chain_stamp;
 	cert_stamp_ = cert_stamp;
-	// The new context has no DH parameters yet, reload_dh_parameters() adds them.
-	dh_stamp_ = file_stamp();
 	if (m_logger) m_logger->Log(LogLevel::Status, "[web:%s] Reloaded SSL certificate and private key", settings_.listening_port.c_str());
 }
 

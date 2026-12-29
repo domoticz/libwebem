@@ -223,6 +223,7 @@ namespace http
 			void try_reload(void (ssl_server::*reload)(), std::string &last_error);
 			// Stamps of the files that were loaded successfully.
 			file_stamp dh_stamp_;
+			std::string dh_parameters_; ///< the DH parameters in use, as PEM text
 			file_stamp cert_stamp_;
 			file_stamp cert_chain_stamp_;
 			std::string last_cert_error_;

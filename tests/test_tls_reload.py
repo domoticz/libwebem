@@ -15,7 +15,9 @@ restart, and keep accepting connections all the time.
 - a renewal from an RSA to an EC key: only the new certificate is served, also
   to a client that prefers RSA
 - a connection that was open during the change keeps working
-- a damaged DH parameters file changes nothing
+- a missing or damaged DH parameters file, or one without its DH block,
+  changes nothing: also after a renewal of the certificate a client that can
+  only do DHE still connects
 
 Usage:
     python test_tls_reload.py <path-to-test_tls_reload_server[.exe]> <openssl>
@@ -163,7 +165,11 @@ def run(exe, openssl, folder):
 
     cert = os.path.join(folder, "live.crt")
     key = os.path.join(folder, "live.key")
-    dh = os.path.join(folder, "live_dh.pem")   # does not exist at first
+    dh = os.path.join(folder, "live_dh.pem")
+    good_dh = os.path.join(folder, "good_dh.pem")
+    subprocess.run([openssl, "dhparam", "-dsaparam", "-out", good_dh, "2048"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    dhe = "DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384"
     install(cert_a, cert, -1000)
     install(key_a, key, -1000)
 
@@ -172,6 +178,9 @@ def run(exe, openssl, folder):
         port = server.port
         check(served(port) == der_a, "the certificate from startup is served")
         check(settled(port) == der_a and server.count("Reloaded") == 0, "unchanged files are not loaded again")
+        check(served(port, dhe) is None, "without DH parameters a client that can only do DHE is refused")
+        install(good_dh, dh, -1000)
+        check(settled(port) == der_a and served(port, dhe) == der_a, "the DH parameters file is loaded when it appears")
         long_lived = connect(port)
         check(ping(long_lived, close=False), "a connection stays open during the changes")
 
@@ -188,12 +197,24 @@ def run(exe, openssl, folder):
         install(cert_b, cert, -800)
         check(settled(port) == der_a, "still waiting for the key")
 
+        os.remove(dh)
         install(key_b, key, -700)   # the certificate file does not change any more
         check(settled(port) == der_b, "key complete: the new certificate is served")
         check(server.count("Reloaded") == 1, "the reload is logged once")
 
+        check(served(port, dhe) == der_b, "DH parameters file missing at the renewal: DHE still works")
+
         install(broken_dh, dh, -600)
         check(settled(port) == der_b, "damaged DH parameters: connections still work")
+        check(served(port, dhe) == der_b, "damaged DH parameters: DHE still works")
+
+        install(cert_b, dh, -590)
+        install(key_a, key, -580)
+        install(cert_a, cert, -580)
+        check(settled(port) == der_a, "renewal with a DH file without its block: the new certificate is served")
+        check(served(port, dhe) == der_a, "and DHE still works")
+        install(good_dh, dh, -570)
+        check(settled(port) == der_a and served(port, dhe) == der_a, "the DH parameters file is complete again")
 
         # Not a renewal of the same kind: the old RSA certificate must be gone
         install(key_c, key, -500)
