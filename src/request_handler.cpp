@@ -553,6 +553,18 @@ void request_handler::handle_request(const request &req, reply &rep, modify_info
 	reply::add_security_headers(&rep, myWebem->m_settings.is_secure(), myWebem->m_settings.content_security_policy);
 }
 
+/// Value of a hexadecimal digit, -1 for any other character.
+static int hex_digit(char c)
+{
+  if ((c >= '0') && (c <= '9'))
+    return c - '0';
+  if ((c >= 'a') && (c <= 'f'))
+    return c - 'a' + 10;
+  if ((c >= 'A') && (c <= 'F'))
+    return c - 'A' + 10;
+  return -1;
+}
+
 bool request_handler::url_decode(const std::string& in, std::string& out)
 {
   out.clear();
@@ -561,8 +573,17 @@ bool request_handler::url_decode(const std::string& in, std::string& out)
   {
     if (in[i] == '%')
     {
-      if (i + 3 <= in.size())
+      const int high = (i + 3 <= in.size()) ? hex_digit(in[i + 1]) : -1;
+      const int low = (high >= 0) ? hex_digit(in[i + 2]) : -1;
+      if (low >= 0)
       {
+        out += static_cast<char>((high << 4) | low);
+        i += 2;
+      }
+      else if (i + 3 <= in.size())
+      {
+        // Not two digits: a stream is slow, but decides these cases (one
+        // digit, a sign, a space) as it always did.
         int value;
         std::istringstream is(in.substr(i + 1, 2));
         if (is >> std::hex >> value)
