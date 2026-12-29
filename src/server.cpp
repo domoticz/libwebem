@@ -7,6 +7,7 @@
 #include <chrono>
 #include <fstream>
 #include <future>
+#include <stdexcept>
 #include <thread>
 #include <sys/stat.h>
 
@@ -326,48 +327,102 @@ ssl_server::ssl_server(const server_settings &settings, request_handler &user_re
 	init([this] { init_connection(); }, [this](auto &&err) { handle_accept(err); });
 }
 
-void ssl_server::init_connection() {
+void ssl_server::apply_settings(boost::asio::ssl::context &ctx) {
 	// the following line gets the passphrase for protected private server keys
-	context_.set_password_callback([this](auto &&...) { return get_passphrase(); });
+	ctx.set_password_callback([this](auto &&...) { return get_passphrase(); });
 
-	if (settings_.ssl_options.empty()) {
-		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL options parameter !", settings_.listening_port.c_str());
-	} else {
-		context_.set_options(settings_.get_ssl_options());
+	if (!settings_.ssl_options.empty()) {
+		ctx.set_options(settings_.get_ssl_options());
 	}
 
 	if (!settings_.cipher_list.empty())
 	{
-		SSL_CTX_set_cipher_list(context_.native_handle(), settings_.cipher_list.c_str());
+		SSL_CTX_set_cipher_list(ctx.native_handle(), settings_.cipher_list.c_str());
+	}
+
+	SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_2_VERSION);
+	SSL_CTX_set_options(ctx.native_handle(), SSL_OP_CIPHER_SERVER_PREFERENCE);
+	SSL_CTX_set_options(ctx.native_handle(), SSL_OP_NO_RENEGOTIATION);
+
+	// Do not work with mobile devices at this time (2016/02)
+	if ((settings_.verify_peer || settings_.verify_fail_if_no_peer_cert) && !settings_.verify_file_path.empty()) {
+		boost::asio::ssl::context::verify_mode verify_mode = 0;
+		if (settings_.verify_peer) {
+			verify_mode |= boost::asio::ssl::context::verify_peer;
+		}
+		if (settings_.verify_fail_if_no_peer_cert) {
+			verify_mode |= boost::asio::ssl::context::verify_fail_if_no_peer_cert;
+		}
+		ctx.set_verify_mode(verify_mode);
+	}
+}
+
+ssl_server::file_stamp ssl_server::get_file_stamp(const std::string &path)
+{
+	file_stamp stamp;
+	struct stat st;
+	if (!path.empty() && !stat(path.c_str(), &st)) {
+		stamp.present = true;
+		stamp.mtime = st.st_mtime;
+		stamp.size = static_cast<long long>(st.st_size);
+	}
+	return stamp;
+}
+
+void ssl_server::load_dh_parameters(boost::asio::ssl::context &ctx)
+{
+	const file_stamp stamp = get_file_stamp(settings_.tmp_dh_file_path);
+	if (!stamp.present)
+		return;
+
+	std::ifstream ifs(settings_.tmp_dh_file_path.c_str());
+	std::string content((std::istreambuf_iterator<char>(ifs)),
+			(std::istreambuf_iterator<char>()));
+	if (content.find("DH PARAMETERS") != std::string::npos) {
+		ctx.use_tmp_dh_file(settings_.tmp_dh_file_path);
+		if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] 'DH PARAMETERS' found in file %s", settings_.listening_port.c_str(), settings_.tmp_dh_file_path.c_str());
+	} else {
+		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL DH parameters from file %s", settings_.listening_port.c_str(), settings_.tmp_dh_file_path.c_str());
+	}
+	// Only now: a load that throws above is tried again on the next accept.
+	dh_stamp_ = stamp;
+}
+
+void ssl_server::init_connection() {
+	apply_settings(context_);
+
+	if (settings_.ssl_options.empty()) {
+		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL options parameter !", settings_.listening_port.c_str());
+	}
+	if (!settings_.cipher_list.empty()) {
 		if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] Enabled ciphers (TLSv1.2) %s", settings_.listening_port.c_str(), settings_.cipher_list.c_str());
 	}
 
-	SSL_CTX_set_min_proto_version(context_.native_handle(), TLS1_2_VERSION);
-	SSL_CTX_set_options(context_.native_handle(), SSL_OP_CIPHER_SERVER_PREFERENCE);
-	SSL_CTX_set_options(context_.native_handle(), SSL_OP_NO_RENEGOTIATION);
-
-	struct stat st;
+	// Each stamp is taken before the file is read: a file that is replaced in
+	// between then still counts as changed.
+	file_stamp stamp = get_file_stamp(settings_.certificate_chain_file_path);
 	if (settings_.certificate_chain_file_path.empty()) {
 		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL certificate chain file parameter !", settings_.listening_port.c_str());
-	} else if (!stat(settings_.certificate_chain_file_path.c_str(), &st)) {
-		cert_chain_tm_ = st.st_mtime;
+	} else if (stamp.present) {
 		context_.use_certificate_chain_file(settings_.certificate_chain_file_path);
+		cert_chain_stamp_ = stamp;
 	} else {
 		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL certificate chain file %s!", settings_.listening_port.c_str(), settings_.certificate_chain_file_path.c_str());
 	}
 
+	stamp = get_file_stamp(settings_.cert_file_path);
 	if (settings_.cert_file_path.empty()) {
 		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL certificate file parameter !", settings_.listening_port.c_str());
-	} else if (!stat(settings_.cert_file_path.c_str(), &st)) {
-		cert_tm_ = st.st_mtime;
+	} else if (stamp.present) {
 		context_.use_certificate_file(settings_.cert_file_path, boost::asio::ssl::context::pem);
+		cert_stamp_ = stamp;
 	} else {
 		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL certificate file %s!", settings_.listening_port.c_str(), settings_.cert_file_path.c_str());
 	}
 
 	if (settings_.private_key_file_path.empty()) {
 		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL private key file parameter !", settings_.listening_port.c_str());
-	} else if (!stat(settings_.private_key_file_path.c_str(), &st)) {
+	} else if (get_file_stamp(settings_.private_key_file_path).present) {
 		// We don't actually bother to track the mtime of the private
 		// key file as it can't sanely change without changing the
 		// certificate too. And may in fact change *before* the
@@ -378,20 +433,11 @@ void ssl_server::init_connection() {
 		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL private key file %s!", settings_.listening_port.c_str(), settings_.private_key_file_path.c_str());
 	}
 
-	// Do not work with mobile devices at this time (2016/02)
 	if (settings_.verify_peer || settings_.verify_fail_if_no_peer_cert) {
 		if (settings_.verify_file_path.empty()) {
 			if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL verify file parameter !", settings_.listening_port.c_str());
 		} else {
 			context_.load_verify_file(settings_.verify_file_path);
-			boost::asio::ssl::context::verify_mode verify_mode = 0;
-			if (settings_.verify_peer) {
-				verify_mode |= boost::asio::ssl::context::verify_peer;
-			}
-			if (settings_.verify_fail_if_no_peer_cert) {
-				verify_mode |= boost::asio::ssl::context::verify_fail_if_no_peer_cert;
-			}
-			context_.set_verify_mode(verify_mode);
 		}
 	}
 
@@ -400,18 +446,8 @@ void ssl_server::init_connection() {
 		// No DH file is a valid choice: the DHE suites are then simply not
 		// offered and ECDHE (no DH parameters needed) still works.
 		if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] no SSL DH parameters file configured, DHE cipher suites disabled", settings_.listening_port.c_str());
-	} else if (!stat(settings_.tmp_dh_file_path.c_str(), &st)) {
-		dhparam_tm_ = st.st_mtime;
-
-		std::ifstream ifs(settings_.tmp_dh_file_path.c_str());
-		std::string content((std::istreambuf_iterator<char>(ifs)),
-				(std::istreambuf_iterator<char>()));
-		if (content.find("DH PARAMETERS") != std::string::npos) {
-			context_.use_tmp_dh_file(settings_.tmp_dh_file_path);
-			if (m_logger) m_logger->Debug(DebugCategory::WebServer, "[web:%s] 'DH PARAMETERS' found in file %s", settings_.listening_port.c_str(), settings_.tmp_dh_file_path.c_str());
-		} else {
-			if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL DH parameters from file %s", settings_.listening_port.c_str(), settings_.tmp_dh_file_path.c_str());
-		}
+	} else if (get_file_stamp(settings_.tmp_dh_file_path).present) {
+		load_dh_parameters(context_);
 	} else {
 		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL DH parameters file %s!", settings_.listening_port.c_str(), settings_.tmp_dh_file_path.c_str());
 	}
@@ -428,56 +464,78 @@ void ssl_server::attach_redirect_allowed_hosts()
 	new_connection_->set_redirect_allowed_hosts(redirect_allowed_hosts_);
 }
 
-void ssl_server::reinit_connection()
+void ssl_server::reload_certificate()
 {
-	struct stat st;
+	const file_stamp chain_stamp = get_file_stamp(settings_.certificate_chain_file_path);
+	const file_stamp cert_stamp = get_file_stamp(settings_.cert_file_path);
+	if (!chain_stamp.changed_from(cert_chain_stamp_) && !cert_stamp.changed_from(cert_stamp_))
+		return;
 
-	// The use_certificate_*/use_private_key_file overloads below throw. This runs from
-	// the accept handler, so an exception would unwind out of io_context::run() and
-	// leave the acceptor un-armed — a routine certbot renewal that rewrites the file
-	// non-atomically could take the HTTPS listener down until the next restart.
-	// Contain it: on failure keep serving with the context we already loaded.
+	// Build a complete new context and swap it in only when everything in it
+	// fits together. Loading into the live context would leave it with a new
+	// certificate and the old key when the key is not written yet, and would
+	// keep serving the old certificate next to the new one when a renewal
+	// changes the key type. Open connections keep the context they started with.
+	boost::asio::ssl::context fresh(settings_.get_ssl_method());
+	apply_settings(fresh);
+	if ((cert_chain_stamp_.present && !chain_stamp.present) || (cert_stamp_.present && !cert_stamp.present))
+		throw std::runtime_error("certificate file is missing");
+	if (chain_stamp.present)
+		fresh.use_certificate_chain_file(settings_.certificate_chain_file_path);
+	if (cert_stamp.present)
+		fresh.use_certificate_file(settings_.cert_file_path, boost::asio::ssl::context::pem);
+	if (!settings_.private_key_file_path.empty())
+		fresh.use_private_key_file(settings_.private_key_file_path, boost::asio::ssl::context::pem);
+	ERR_clear_error();
+	if (SSL_CTX_check_private_key(fresh.native_handle()) != 1) {
+		ERR_clear_error();
+		throw std::runtime_error("private key does not match the certificate");
+	}
+	// The CA certificates for client verification are read at startup only:
+	// share the store of the current context.
+	X509_STORE *store = SSL_CTX_get_cert_store(context_.native_handle());
+	if (X509_STORE_up_ref(store) == 1)
+		SSL_CTX_set_cert_store(fresh.native_handle(), store);
+
+	context_ = std::move(fresh);
+	cert_chain_stamp_ = chain_stamp;
+	cert_stamp_ = cert_stamp;
+	// The new context has no DH parameters yet, reload_dh_parameters() adds them.
+	dh_stamp_ = file_stamp();
+	if (m_logger) m_logger->Log(LogLevel::Status, "[web:%s] Reloaded SSL certificate and private key", settings_.listening_port.c_str());
+}
+
+void ssl_server::reload_dh_parameters()
+{
+	if (get_file_stamp(settings_.tmp_dh_file_path).changed_from(dh_stamp_))
+		load_dh_parameters(context_);
+}
+
+void ssl_server::try_reload(void (ssl_server::*reload)(), std::string &last_error)
+{
+	// The loads throw on a bad file. This runs from the accept handler, so an
+	// exception would unwind out of io_context::run() and leave the acceptor
+	// un-armed. Contain it: keep serving with what is loaded and try again on
+	// the next accept. A file that stays bad is logged once, not per connection.
+	std::string error;
 	try {
-
-	if ((!settings_.certificate_chain_file_path.empty() &&
-	     !stat(settings_.certificate_chain_file_path.c_str(), &st) &&
-	     st.st_mtime != cert_chain_tm_)) {
-		cert_chain_tm_ = st.st_mtime;
-		if (m_logger) m_logger->Log(LogLevel::Status, "[web:%s] Reloading SSL certificate chain file", settings_.listening_port.c_str());
-		context_.use_certificate_chain_file(settings_.certificate_chain_file_path);
-	}
-
-	if (!settings_.cert_file_path.empty() &&
-	    !stat(settings_.cert_file_path.c_str(), &st) &&
-	    st.st_mtime != cert_tm_) {
-		cert_tm_ = st.st_mtime;
-		if (m_logger) m_logger->Log(LogLevel::Status, "[web:%s] Reloading SSL certificate and private key", settings_.listening_port.c_str());
-		context_.use_certificate_file(settings_.cert_file_path, boost::asio::ssl::context::pem);
-		context_.use_private_key_file(settings_.private_key_file_path, boost::asio::ssl::context::pem);
-	}
-
-	if (!settings_.tmp_dh_file_path.empty() &&
-	    !stat(settings_.tmp_dh_file_path.c_str(), &st) &&
-	    st.st_mtime != dhparam_tm_) {
-		dhparam_tm_ = st.st_mtime;
-		std::ifstream ifs(settings_.tmp_dh_file_path.c_str());
-		std::string content((std::istreambuf_iterator<char>(ifs)),
-				(std::istreambuf_iterator<char>()));
-		if (content.find("DH PARAMETERS") != std::string::npos) {
-			if (m_logger) m_logger->Log(LogLevel::Status, "[web:%s] Reloading SSL DH parameters", settings_.listening_port.c_str());
-			context_.use_tmp_dh_file(settings_.tmp_dh_file_path);
-		} else {
-			if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] missing SSL DH parameters from file %s", settings_.listening_port.c_str(), settings_.tmp_dh_file_path.c_str());
-		}
-	}
-
+		(this->*reload)();
 	}
 	catch (const std::exception &e) {
-		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] failed to reload SSL material (%s); continuing with the previously loaded certificate", settings_.listening_port.c_str(), e.what());
+		error = e.what();
 	}
 	catch (...) {
-		if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] failed to reload SSL material; continuing with the previously loaded certificate", settings_.listening_port.c_str());
+		error = "unknown error";
 	}
+	if (!error.empty() && (error != last_error) && m_logger)
+		m_logger->Log(LogLevel::Error, "[web:%s] failed to reload SSL material (%s); continuing with what was loaded before", settings_.listening_port.c_str(), error.c_str());
+	last_error = error;
+}
+
+void ssl_server::reinit_connection()
+{
+	try_reload(&ssl_server::reload_certificate, last_cert_error_);
+	try_reload(&ssl_server::reload_dh_parameters, last_dh_error_);
 
 	// Always produce the next pending connection, even if the reload above failed:
 	// do_accept() is about to hand its socket to async_accept.
@@ -492,7 +550,7 @@ void ssl_server::do_accept() {
 	if (!acceptor_.is_open())
 		return; // stopped
 
-	// reinit_connection() contains its own try/catch around the certificate reload, but
+	// reinit_connection() contains any failure of the certificate reload, but
 	// the connection allocation after it can still throw. Same reasoning as the plain
 	// server: an escape here would kill the accept loop. Retry instead.
 	try {

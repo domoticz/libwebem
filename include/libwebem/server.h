@@ -199,14 +199,39 @@ namespace http
 			/// acceptor un-armed. The connection allocation afterwards still can throw
 			/// under memory pressure, which do_accept() handles by retrying.
 			void reinit_connection();
-			time_t dhparam_tm_;
-			time_t cert_tm_;
+
+			/// What a certificate file looked like when it was loaded. The size
+			/// is there for a file still being written within the same second.
+			struct file_stamp
+			{
+				bool present{ false };
+				time_t mtime{ 0 };
+				long long size{ 0 };
+				bool changed_from(const file_stamp &loaded) const
+				{
+					return present && (!loaded.present || (mtime != loaded.mtime) || (size != loaded.size));
+				}
+			};
+			static file_stamp get_file_stamp(const std::string &path);
+			/// Everything in the context that does not come from the certificate files.
+			void apply_settings(boost::asio::ssl::context &ctx);
+			void load_dh_parameters(boost::asio::ssl::context &ctx);
+			/// Replace context_ when a certificate file changed. Throws, with
+			/// context_ and the stamps untouched, when the new files are not usable (yet).
+			void reload_certificate();
+			void reload_dh_parameters();
+			void try_reload(void (ssl_server::*reload)(), std::string &last_error);
+			// Stamps of the files that were loaded successfully.
+			file_stamp dh_stamp_;
+			file_stamp cert_stamp_;
+			file_stamp cert_chain_stamp_;
+			std::string last_cert_error_;
+			std::string last_dh_error_;
 			/// Hand new_connection_ the allowed_hosts list its plain HTTP redirect
 			/// checks the Host against (only with redirect_plain_http and a
 			/// non-empty list). Built once and shared, not copied per connection.
 			void attach_redirect_allowed_hosts();
 			std::shared_ptr<const std::vector<std::string>> redirect_allowed_hosts_;
-			time_t cert_chain_tm_;
 
 			/// callback for the certficiate passphrase
 			std::string get_passphrase() const;
