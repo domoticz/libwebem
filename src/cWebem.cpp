@@ -1064,6 +1064,7 @@ namespace http {
 			}
 			{
 				rep.status = reply::ok;
+				bool bFailed = false;
 				try
 				{
 					pageFun(session, req, rep);
@@ -1071,10 +1072,22 @@ namespace http {
 				catch (std::exception& e)
 				{
 					if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] PO exception occurred : '%s'", GetPort().c_str(), e.what());
+					bFailed = true;
 				}
 				catch (...)
 				{
 					if (m_logger) m_logger->Log(LogLevel::Error, "[web:%s] PO unknown exception occurred", GetPort().c_str());
+					bFailed = true;
+				}
+				if (bFailed)
+				{
+					// Whatever the page had filled in is incomplete: a 200 would
+					// present it as the answer.
+					rep = reply::stock_reply(reply::internal_server_error);
+					reply::add_header(&rep, "Cache-Control", "no-cache");
+					ApplyCorsHeaders(rep, req);
+					reply::add_security_headers(&rep, m_settings.is_secure(), m_settings.content_security_policy);
+					return true;
 				}
 				std::string attachment;
 				for (const auto &header : rep.headers)
