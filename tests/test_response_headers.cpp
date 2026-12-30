@@ -328,6 +328,20 @@ static void test_security_headers()
     CHECK(!header_present(plain, "Strict-Transport-Security"));
 }
 
+static void test_referrer_policy()
+{
+    reply rep = reply::stock_reply(reply::not_found);
+    reply::add_security_headers(&rep, false);
+    CHECK(rep.header_to_string().find("Referrer-Policy: strict-origin-when-cross-origin\r\n") != std::string::npos);
+
+    reply own;
+    reply::add_header(&own, "Referrer-Policy", "no-referrer", true);
+    reply::add_security_headers(&own, false);
+    const std::string headers = own.header_to_string();
+    CHECK(headers.find("Referrer-Policy: no-referrer\r\n") != std::string::npos);
+    CHECK(headers.find("strict-origin") == std::string::npos);
+}
+
 static void test_locked_status()
 {
     reply rep = reply::stock_reply(reply::locked);
@@ -339,6 +353,7 @@ static void test_locked_status()
 int main()
 {
     test_locked_status();
+    test_referrer_policy();
     test_download_delete_after();
     test_security_headers();
     test_add_header_rejects_crlf();

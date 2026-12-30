@@ -21,6 +21,15 @@ New settings (`server_settings`):
 - `bool parse_multipart_when_not_signed_in` (default `true`, as before). Set it
   to `false` when no whitelisted page or command takes a multipart body.
 
+Behavior and enum changes:
+
+- **Responses with security headers now carry `Referrer-Policy:
+  strict-origin-when-cross-origin`.** A page that sets its own `Referrer-Policy`
+  keeps it.
+- **`reply::status_type` gained `locked` (423).** Same: only an exhaustive
+  `switch` is affected. A backend that answers 423 over FastCGI now reaches the
+  client as 423 instead of 500.
+
 New calls:
 
 - `cWebem::AllowFileUpload(idname)` with `server_settings::body_spill_directory`:
@@ -386,9 +395,6 @@ The same policy also admits cookie-less WebSocket upgrade origins (see
   replies 500.
 - **`reply::status_type` gained `payload_too_large` (413) and `uri_too_long`
   (414).** Only affects an exhaustive `switch` over the enum.
-- **`reply::status_type` gained `locked` (423).** Same: only an exhaustive
-  `switch` is affected. A backend that answers 423 over FastCGI now reaches the
-  client as 423 instead of 500.
 - **`server_settings` gained many fields.** Assigning members is fine;
   aggregate-initialising the struct positionally (`server_settings s = {...}`)
   is not, and never was advisable.

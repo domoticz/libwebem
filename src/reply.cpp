@@ -330,6 +330,9 @@ void reply::add_security_headers(reply *rep, bool is_tls, const std::string &con
 	if (is_tls)
 		add_header(rep, "Strict-Transport-Security", "max-age=31536000; includeSubDomains", true);
 	add_header(rep, "X-Content-Type-Options", "nosniff", true);
+	// Other sites get at most the origin in the Referer header, never a path; a
+	// page that sends its own policy keeps it.
+	add_header_if_absent(rep, "Referrer-Policy", "strict-origin-when-cross-origin");
 	// A page that sends its own policy (for example a self-contained document
 	// with inline script) keeps it.
 	if (!content_security_policy.empty())
