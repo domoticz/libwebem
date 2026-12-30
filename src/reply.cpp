@@ -46,6 +46,7 @@ namespace status_strings {
 	constexpr auto not_implemented = "HTTP/1.1 501 Not Implemented\r\n";
 	constexpr auto bad_gateway = "HTTP/1.1 502 Bad Gateway\r\n";
 	constexpr auto service_unavailable = "HTTP/1.1 503 Service Unavailable\r\n";
+	constexpr auto locked = "HTTP/1.1 423 Locked\r\n";
 
 	std::string to_string(const reply::status_type &status)
 	{
@@ -95,6 +96,8 @@ namespace status_strings {
 				return bad_gateway;
 			case reply::service_unavailable:
 				return service_unavailable;
+			case reply::locked:
+				return locked;
 			default:
 				return internal_server_error;
 		}
@@ -238,6 +241,10 @@ namespace stock_replies {
 					     "<head><title>Service Unavailable</title></head>"
 					     "<body><h1>503 Service Unavailable</h1></body>"
 					     "</html>";
+	constexpr auto locked = "<html>"
+				"<head><title>Locked</title></head>"
+				"<body><h1>423 Locked</h1></body>"
+				"</html>";
 
 	std::string to_string(const reply::status_type &status)
 	{
@@ -287,6 +294,8 @@ namespace stock_replies {
 				return bad_gateway;
 			case reply::service_unavailable:
 				return service_unavailable;
+			case reply::locked:
+				return locked;
 			default:
 				return internal_server_error;
 		}

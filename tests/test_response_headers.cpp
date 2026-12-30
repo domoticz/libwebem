@@ -328,8 +328,17 @@ static void test_security_headers()
     CHECK(!header_present(plain, "Strict-Transport-Security"));
 }
 
+static void test_locked_status()
+{
+    reply rep = reply::stock_reply(reply::locked);
+    CHECK(static_cast<int>(rep.status) == 423);
+    CHECK(rep.header_to_string().rfind("HTTP/1.1 423 Locked\r\n", 0) == 0);
+    CHECK(rep.content.find("423 Locked") != std::string::npos);
+}
+
 int main()
 {
+    test_locked_status();
     test_download_delete_after();
     test_security_headers();
     test_add_header_rejects_crlf();
