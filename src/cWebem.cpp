@@ -1234,23 +1234,42 @@ namespace http {
 
 		bool cWebem::FindDocumentOverlay(const std::string &request_path, std::string &full_path)
 		{
-			std::lock_guard<std::mutex> lock(m_configMutex);
-			for (const auto &overlay : m_documentOverlays)
+			// Copy the directory of the matching overlays, so the disk is not touched while the lock is held
+			std::vector<std::string> candidates;
 			{
-				const std::string &prefix = overlay.first;
-				if ((request_path.size() <= prefix.size()) || (request_path.compare(0, prefix.size(), prefix) != 0))
-					continue;
-
-				const std::string candidate = overlay.second + request_path.substr(prefix.size());
-				// A stylesheet or script may be there only as the .gz which is served in its place
-				for (const std::string &file : { candidate, candidate + ".gz" })
+				std::lock_guard<std::mutex> lock(m_configMutex);
+				for (const auto &overlay : m_documentOverlays)
 				{
-					struct stat sb;
-					if ((stat(file.c_str(), &sb) == 0) && ((sb.st_mode & S_IFREG) == S_IFREG))
-					{
-						full_path = candidate;
-						return true;
-					}
+					const std::string &prefix = overlay.first;
+					if ((request_path.size() <= prefix.size()) || (request_path.compare(0, prefix.size(), prefix) != 0))
+						continue;
+					candidates.push_back(overlay.second + request_path.substr(prefix.size()));
+				}
+			}
+
+			for (const std::string &candidate : candidates)
+			{
+				struct stat sb;
+				if ((stat(candidate.c_str(), &sb) == 0) && ((sb.st_mode & S_IFREG) == S_IFREG))
+				{
+					full_path = candidate;
+					return true;
+				}
+
+				// A stylesheet or script may be there only as the .gz which is served in its place.
+				// The request handler only looks for that .gz for these types, so only these count.
+				const size_t dot = candidate.find_last_of('.');
+				const size_t slash = candidate.find_last_of('/');
+				if ((dot == std::string::npos) || ((slash != std::string::npos) && (dot < slash)))
+					continue;
+				const std::string extension = candidate.substr(dot + 1);
+				if ((extension.find("js") == std::string::npos) && (extension.find("htm") == std::string::npos) && (extension.find("css") == std::string::npos))
+					continue;
+				const std::string gz = candidate + ".gz";
+				if ((stat(gz.c_str(), &sb) == 0) && ((sb.st_mode & S_IFREG) == S_IFREG))
+				{
+					full_path = candidate;
+					return true;
 				}
 			}
 			return false;

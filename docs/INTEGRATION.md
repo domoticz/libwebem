@@ -114,7 +114,7 @@ GET /images/logo.png  ->  /var/lib/myapp/images/logo.png   if it is there
                       ->  /var/www/myapp/images/logo.png   otherwise
 ```
 
-Only requests below the prefix are looked for in the overlay directory. It has no effect on a document root which is a zip file.
+Only requests below the prefix are looked for in the overlay directory. It has no effect on a document root which is a zip file. Only files are looked for: a directory URL such as `/images/sub/` is not resolved to an `index.html` in the overlay. A `.gz` without the plain file counts only when the extension contains `js`, `htm` or `css` (the same test as the request handler), the types for which gzip versions are served; for any other file the search goes on with the next overlay and the document root.
 
 ---
 
