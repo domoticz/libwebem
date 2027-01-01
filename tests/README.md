@@ -33,6 +33,7 @@ This directory holds two kinds of tests:
 | `test_refused_body.py` | The answer to a request refused on its head reaches a client that sends its whole body first: 401, 413 and 503, eight uploads each, plain and over TLS (with the certificate of `test_tls_handshake_timeout.py`; without it only plain), and also as a later request on a connection. The 401 has the security and CORS headers, removes the session cookie, and has `WWW-Authenticate` with `AUTH_BASIC`. A client that never closes is dropped after 5 s of silence, 30 s in total or 128 MiB, and a server stop does not wait for one. Uses the server of `test_auth_bypass.py`. Takes about 45 s. |
 | `test_download_leak.py` | Many completed and aborted `download_file` responses do not grow the server's committed memory (the per-download 16 KB buffer leak); an attachment name containing control characters is rejected as a 500 rather than silently streaming the file with no `Content-Disposition` header. A file sent with `delete_after` is gone after a complete download, an aborted one, a HEAD request, a failed open and a server stop, and one without it stays. An empty line after a request body does not spoil the next request; a slow reader gets a long answer whole, one that does not read at all is dropped, and an event stream gets its keepalive. |
 | `test_uploads.py` | Multipart uploads through a real listener: binary content, text fields and empty values arrive intact, malformed bodies are refused, and a large upload does not leave its receive buffer on the connection. A large upload of an action named with `AllowFileUpload` goes to disk: only for administrators, intact, without a matching amount of memory, and its temporary file is removed afterwards, also when the client goes away. Without a login it is refused on its head (401), above the limit with 413, and when it cannot be stored with 503. |
+| `test_document_overlay.py` | `AddDocumentOverlay`: a file below the prefix is served from the overlay directory when it is there (also in a subdirectory, and a stylesheet which is there only as its `.gz`) and from the document root when it is not; a path outside the prefix, or one which only begins like it, is not served from the overlay; `..`, encoded or not, does not leave it. |
 | `test_cors.py` | API/page responses carry no CORS header by default; an unlisted Origin gets nothing; an allow-listed Origin is echoed exactly with `Vary: Origin`; static assets are unaffected (still unconditional `*`); a WebSocket upgrade from a foreign Origin is rejected for a trusted-network-authenticated session, including same-origin default-port normalisation. The policy is runtime-switchable via `cWebem::SetCorsPolicy()`: a `*` entry echoes any Origin (never a literal `*`), `cors_allow_trusted_networks` echoes IP-literal origins inside trusted ranges (hostnames never resolved), and both apply to WebSocket upgrades too. |
 | `test_ws_write_race.py` | `WS_Write()` called from an independent application thread while the io thread is tearing a connection down (client RST) does not crash or hang the server under sustained load. This is a stress test, not a proof — MSVC has no ThreadSanitizer, so a clean run demonstrates survival under load, not the absence of a data race. |
 | `test_tls_handshake_timeout.py` | A client that completes the TCP handshake but never sends a TLS ClientHello is dropped near the configured `tls_handshake_timeout` instead of being held open indefinitely (previously bounded only by the 20-minute abandoned-connection timeout). Needs `openssl` at configure time to generate a throwaway self-signed certificate; see below. |
@@ -81,6 +82,7 @@ itself only checks the process exit code, not the count:
 | `test_uploads.py` | 39 |
 | `test_download_leak.py` over TLS (`test_download_leak_tls`) | 57 |
 | `test_uploads.py` over TLS (`test_uploads_tls`) | 39 |
+| `test_document_overlay.py` | 12 |
 | `test_cors.py` | 23 |
 | `test_ws_write_race.py` | 7 |
 | `test_dns_rebinding.py` | 5 |
@@ -91,7 +93,7 @@ itself only checks the process exit code, not the count:
 | `test_handler_errors.py` | 65 |
 | `test_tls_reload.py` | 24 |
 
-**2019 checks across 27 suites, 0 failures**, on a clean build.
+**2031 checks across 28 suites, 0 failures**, on a clean build.
 
 ## Running one suite manually
 
@@ -113,6 +115,7 @@ python tests/test_auth_bypass.py        build/tests/test_auth_bypass_server
 python tests/test_download_leak.py      build/tests/test_download_leak_server
 python tests/test_uploads.py            build/tests/test_uploads_server
 python tests/run_over_tls.py <cert> <key> tests/test_uploads.py build/tests/test_uploads_server
+python tests/test_document_overlay.py   build/tests/test_document_overlay_server
 python tests/test_cors.py               build/tests/test_cors_server
 python tests/test_ws_write_race.py      build/tests/test_ws_write_race_server
 python tests/test_tls_handshake_timeout.py build/tests/test_tls_handshake_timeout_server <cert> <key>

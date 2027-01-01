@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(webem VERSION 1.35.0 LANGUAGES CXX)
+project(webem VERSION 1.36.0 LANGUAGES CXX)
 
 include(FetchContent)
 

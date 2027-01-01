@@ -101,6 +101,21 @@ server.SetWebCompressionMode(http::server::WWW_USE_STATIC_GZ_FILES);
 server.SetWebCompressionMode(http::server::WWW_FORCE_NO_GZIP_SUPPORT);
 ```
 
+#### Files the application writes
+
+The document root is often read-only, or replaced when the application is upgraded. Files which the application writes while it runs (uploads, files generated from a database) can be kept in a directory of their own and served under the same URLs with `AddDocumentOverlay()`:
+
+```cpp
+server.AddDocumentOverlay("/images/", "/var/lib/myapp/images");
+```
+
+```
+GET /images/logo.png  ->  /var/lib/myapp/images/logo.png   if it is there
+                      ->  /var/www/myapp/images/logo.png   otherwise
+```
+
+Only requests below the prefix are looked for in the overlay directory. It has no effect on a document root which is a zip file.
+
 ---
 
 ### Registering Request Handlers
