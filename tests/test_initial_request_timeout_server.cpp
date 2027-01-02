@@ -34,11 +34,35 @@
 //
 #include <libwebem/cWebem.h>
 
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
 using namespace http::server;
+
+namespace {
+
+// Status lines only, so that the driver can count what an operator would see
+class StatusLogger : public IWebServerLogger
+{
+public:
+	void Log(LogLevel level, const char *fmt, ...) override
+	{
+		if (level != LogLevel::Status)
+			return;
+		va_list args;
+		va_start(args, fmt);
+		char line[512];
+		std::vsnprintf(line, sizeof(line), fmt, args);
+		va_end(args);
+		std::printf("LOG %s\n", line);
+		std::fflush(stdout);
+	}
+	void Debug(DebugCategory, const char *, ...) override {}
+};
+
+} // namespace
 
 int main(int argc, char **argv)
 {
@@ -54,7 +78,7 @@ int main(int argc, char **argv)
 	settings.server_name = "libwebem-initial-request-timeout-test/1.0";
 	settings.initial_request_timeout = static_cast<int>(std::strtol(argv[2], nullptr, 10));
 
-	cWebem server(settings, "./www");
+	cWebem server(settings, "./www", std::make_shared<StatusLogger>());
 
 	// CheckAuthentication fails closed when the user table is empty, so
 	// register one even though the endpoint below bypasses it anyway.

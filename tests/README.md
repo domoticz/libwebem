@@ -86,7 +86,7 @@ itself only checks the process exit code, not the count:
 | `test_cors.py` | 23 |
 | `test_ws_write_race.py` | 7 |
 | `test_dns_rebinding.py` | 5 |
-| `test_initial_request_timeout.py` | 10 |
+| `test_initial_request_timeout.py` | 13 |
 | `test_ws_close.py` | 97 |
 | `test_tls_handshake_timeout.py` | 7 |
 | `test_https_redirect.py` | 48 |
