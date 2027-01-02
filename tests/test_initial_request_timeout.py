@@ -195,6 +195,31 @@ def test_slow_trickle_still_dropped_near_timeout(exe):
         check(http_ping(srv.port), "server still serves real requests after the timeout fired")
 
 
+def test_log_line_is_throttled_per_address(exe):
+    print("\n[initial request timeout] repeated drops of one address must not add a log "
+          "line each")
+    TIMEOUT_SECS = 2
+    CONNECTIONS = 5
+
+    srv = Server(exe, TIMEOUT_SECS)
+    try:
+        socks = [socket.create_connection(("127.0.0.1", srv.port), timeout=10)
+                 for _ in range(CONNECTIONS)]
+        # _wait_for_close also returns a time when its own wait runs out, hence the bound
+        times = [_wait_for_close(s, TIMEOUT_SECS + 8.0) for s in socks]
+        dropped = [t is not None and t <= TIMEOUT_SECS + 8.0 for t in times]
+        for s in socks:
+            s.close()
+        check(all(dropped), "all %d silent connections were dropped" % CONNECTIONS)
+        check(http_ping(srv.port), "server still serves real requests")
+    finally:
+        srv.stop()
+
+    lines = [l for l in srv.proc.stdout.read().splitlines() if "no complete request" in l]
+    check(len(lines) == 1,
+          "one log line for %d drops of the same address (got %d)" % (CONNECTIONS, len(lines)))
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: %s <path-to-test_initial_request_timeout_server>" % sys.argv[0])
@@ -206,6 +231,7 @@ def main():
 
     test_silent_connection_dropped_near_timeout(exe)
     test_slow_trickle_still_dropped_near_timeout(exe)
+    test_log_line_is_throttled_per_address(exe)
 
     print("\n%d checks, %d failure(s)" % (CHECKS, FAILURES))
     return 0 if FAILURES == 0 else 1

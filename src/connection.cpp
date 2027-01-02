@@ -2194,8 +2194,17 @@ namespace http {
 				return; // first request completed (or connection already stopping), timer cancelled
 			if (error)
 				return;
-			if (m_logger) m_logger->Log(LogLevel::Status, "%s -> no complete request within %d seconds of connecting, dropping connection",
-						    host_remote_endpoint_address_.c_str(), initial_request_timeout_);
+			// Throttled per address like the TLS handshake timeout: a client that never
+			// completes a request could otherwise add a line for every connection it opens
+			if (m_logger)
+			{
+				if (connection_manager_.should_log_client_error(host_remote_endpoint_address_))
+					m_logger->Log(LogLevel::Status, "%s -> no complete request within %d seconds of connecting, dropping connection",
+						host_remote_endpoint_address_.c_str(), initial_request_timeout_);
+				else
+					m_logger->Debug(DebugCategory::WebServer, "%s -> no complete request within %d seconds of connecting, dropping connection",
+						host_remote_endpoint_address_.c_str(), initial_request_timeout_);
+			}
 			connection_manager_.stop(shared_from_this());
 		}
 
